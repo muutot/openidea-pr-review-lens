@@ -1,0 +1,54 @@
+id = "muutot.pr-review-lens"
+name = "PR Review Lens"
+version = "0.1.0"
+description = "Show GitHub PR review comments inline at their lines, resolved from the checked-out branch."
+authors = ["Muu"]
+license = "Apache-2.0"
+change-notes = "0.1.0 — first release: resolve PR from branch name (or GitHub head-branch lookup), load review comments, show them as line-end annotations with Markdown hovers."
+categories = ["vcs", "tools"]
+engines.openidea = "^1.16"
+wasm = "dist/plugin.wasm"
+activation = [
+  "on-startup-finished",
+  "on-command:*",
+  "on-event:vcs-changed",
+  "on-event:file-opened",
+  "on-event:editor-focused",
+]
+
+[capabilities]
+required = ["project.read", "editor.read", "events", "storage", "vcs.read", "net:api.github.com", "net:api.gitcode.com", "secrets"]
+
+[[contributes.secrets]]
+name = "gh"
+label = "GitHub token"
+description = "Optional GitHub PAT for private repos or higher API rate limits (public_repo scope is enough)."
+
+[[contributes.secrets]]
+name = "gitcode"
+label = "GitCode token"
+description = "Fallback GitCode PAT when no token is embedded in the git remote URL."
+
+[[contributes.commands]]
+id = "reload"
+title = "PR Review Lens: Reload comments for this PR"
+category = "PR Review Lens"
+
+[[contributes.commands]]
+id = "clear"
+title = "PR Review Lens: Clear comments"
+category = "PR Review Lens"
+
+[[contributes.commands]]
+id = "set-token"
+title = "PR Review Lens: Set token"
+category = "PR Review Lens"
+
+[[contributes.commands]]
+id = "set-source"
+title = "PR Review Lens: Set source repo / PR URL…"
+category = "PR Review Lens"
+
+[contributes.settings]
+title = "PR Review Lens"
+schema = "settings.schema.json"

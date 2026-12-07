@@ -1,0 +1,16 @@
+{
+  "properties": {
+    "showResolved": {
+      "type": "boolean",
+      "title": "Show resolved comments",
+      "description": "Also show review threads GitHub marks as resolved.",
+      "default": false
+    },
+    "maxComments": {
+      "type": "integer",
+      "title": "Max comments per file",
+      "description": "Cap on the annotations loaded for one file (0 = unlimited).",
+      "default": 200
+    }
+  }
+}
