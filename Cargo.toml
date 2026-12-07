@@ -3,7 +3,7 @@ name = "pr-review-lens"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Load GitHub PR review comments into the editor as line-level hover annotations."
+description = "Load GitHub/GitCode PR review comments into the editor as line-level hover annotations."
 
 [workspace]
 
@@ -11,6 +11,6 @@ description = "Load GitHub PR review comments into the editor as line-level hove
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-openidea-plugin = { path = "../../../sdk/rust/openidea-plugin" }
+openidea-plugin = { git = "ssh://git@ssh.github.com:443/l0ng-ai/openidea.git", tag = "v0.1.57" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

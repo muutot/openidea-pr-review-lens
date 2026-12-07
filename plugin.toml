@@ -1,7 +1,7 @@
 id = "muutot.pr-review-lens"
 name = "PR Review Lens"
 version = "0.1.0"
-description = "Show GitHub PR review comments inline at their lines, resolved from the checked-out branch."
+description = "Show GitHub/GitCode PR review comments inline at their lines, resolved from the checked-out branch or an explicit source URL."
 authors = ["Muu"]
 license = "Apache-2.0"
 change-notes = "0.1.0 — first release: resolve PR from branch name (or GitHub head-branch lookup), load review comments, show them as line-end annotations with Markdown hovers."
