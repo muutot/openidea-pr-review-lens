@@ -1973,6 +1973,36 @@ mod tests {
     }
 
     #[test]
+    fn cached_decorations_match_absolute_event_paths() {
+        // P2 regression: FileOpened/EditorFocused pass an absolute editor path,
+        // cached comments carry a repo-relative path. `decorations` must use
+        // `same_file` so the annotation set never silently drops to zero.
+        let comments = vec![Comment {
+            path: "src/a.rs".into(),
+            line: 2,
+            author: "alice".into(),
+            body: "hi".into(),
+            ..Comment::default()
+        }];
+        assert_eq!(decorations(&comments, "/project/src/a.rs", 200).len(), 1);
+        assert_eq!(decorations(&comments, "src/a.rs", 200).len(), 1);
+        assert_eq!(decorations(&comments, "/project/src/b.rs", 200).len(), 0);
+    }
+
+    #[test]
+    fn saved_source_never_contains_url_token() {
+        // P2 regression: token from a source URL must be stripped (moved to the
+        // keychain secret) before the source metadata is persisted to storage.
+        let (mut info, _pr) = parse_source_url("https://oauth2:SYNTHETIC_TOKEN@gitcode.com/o/r/pulls/42").unwrap();
+        assert_eq!(info.url_token.as_deref(), Some("SYNTHETIC_TOKEN"));
+        let _ = info.url_token.take(); // what set-source/load do before save_state
+        let saved = SavedState { source: Some(info), ..SavedState::default() };
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(!json.contains("SYNTHETIC_TOKEN"), "token leaked into persisted state: {json}");
+        assert!(!json.contains("url_token\":\""), "empty token field should be omitted or null: {json}");
+    }
+
+    #[test]
     fn parses_source_urls() {
         let (gh, pr) = parse_source_url("https://github.com/l0ng-ai/openidea/pull/8153").unwrap();
         assert_eq!(
