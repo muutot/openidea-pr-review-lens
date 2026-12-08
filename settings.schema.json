@@ -1,16 +1,46 @@
 {
   "properties": {
+    "showInline": {
+      "type": "boolean",
+      "title": "Inline line-end markers",
+      "description": "Also show a 💬 label after commented lines. Off by default: use the gutter icon and the Review Comments view instead.",
+      "default": false
+    },
     "showResolved": {
       "type": "boolean",
       "title": "Show resolved comments",
-      "description": "Also show review threads GitHub marks as resolved.",
-      "default": false
+      "description": "Also show review threads the host marks as resolved/outdated (GitCode marks most reviewed lines outdated after the author updates them).",
+      "default": true
     },
     "maxComments": {
       "type": "integer",
       "title": "Max comments per file",
       "description": "Cap on the annotations loaded for one file (0 = unlimited).",
       "default": 200
+    },
+    "ignoredAuthors": {
+      "type": "string",
+      "title": "Hidden authors",
+      "description": "Comma-separated logins whose comments are hidden from the review list (e.g. ascend-robot,AtlasAccount). Empty = hide none. No automatic bot detection.",
+      "default": ""
+    },
+    "ignoredPhrases": {
+      "type": "string",
+      "title": "Hidden phrases",
+      "description": "Comma-separated exact comment texts; a comment is hidden only when its whole body equals one of them, ignoring case and surrounding whitespace (e.g. /lgtm,/approve,compile). Empty = hide none. Nothing is built in.",
+      "default": ""
+    },
+    "showVersion": {
+      "type": "boolean",
+      "title": "Show plugin version",
+      "description": "Display the PR Review Lens version in the top-left of the detail panel. Off by default.",
+      "default": false
+    },
+    "showRuler": {
+      "type": "boolean",
+      "title": "Show comment ruler",
+      "description": "Show a navigation strip on the right edge with one mark per review comment; click a mark to jump to that comment. Off by default.",
+      "default": false
     }
   }
 }

@@ -1,10 +1,10 @@
 id = "muutot.pr-review-lens"
 name = "PR Review Lens"
-version = "0.1.0"
+version = "1.0.0"
 description = "Show GitHub/GitCode PR review comments inline at their lines, resolved from the checked-out branch or an explicit source URL."
 authors = ["Muu"]
 license = "Apache-2.0"
-change-notes = "0.1.0 — first release: resolve PR from branch name (or GitHub head-branch lookup), load review comments, show them as line-end annotations with Markdown hovers."
+change-notes = "1.0.0 — major release: HTML list with sortable/reorderable/resizable columns, per-comment detail view with replies (incl. nested reply), right-edge comment ruler, resolve/unresolve, author/phrase filters, branch-aware isolation and auto-reload on checkout, GitCode v5 API. 0.2.0 — gutter icons. 0.1.0 — first release."
 categories = ["vcs", "tools"]
 engines.openidea = "^1.16"
 wasm = "dist/plugin.wasm"
