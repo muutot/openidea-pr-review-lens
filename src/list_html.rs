@@ -283,6 +283,24 @@ const SCRIPT: &str = r#"
 
 /// Build the comment-list document. `comments_json` is a JSON array of Comment
 /// objects; `title` is the context label (e.g. "All review comments").
+/// JSON safe to embed inside an inline `<script>`: escaping `<` (as `\u003c`)
+/// and the JS line separators keeps a review body containing `</script>` from
+/// terminating the script block or injecting code through the frame bridge.
+fn json_for_script(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        match c {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn list_html(comments_json: &str, _title: &str, has_back: bool, layout_json: &str, show_version: bool) -> String {
     let back = if has_back {
         "<button id=\"back\" class=\"btn\" title=\"All comments\">← All</button>".to_owned()
@@ -308,18 +326,46 @@ pub fn list_html(comments_json: &str, _title: &str, has_back: bool, layout_json:
            <table><colgroup id=\"cols\"></colgroup><thead><tr id=\"head\"></tr></thead><tbody id=\"rows\"></tbody></table>\
          {ver_html}\
          </div>\
-         <script>window.__LAYOUT__ = {layout_json};</script>\
-         <script>window.__COMMENTS__ = {comments_json};</script>\
+         <script>window.__LAYOUT__ = {layout_js};</script>\
+         <script>window.__COMMENTS__ = {comments_js};</script>\
          <script>{SCRIPT}</script>",
         STYLE = STYLE,
         SCRIPT = SCRIPT,
         back = back,
-        comments_json = comments_json,
-        layout_json = layout_json,
+        comments_js = json_for_script(comments_json),
+        layout_js = json_for_script(&layout_json),
         ver_html = if show_version {
             format!("<div class=\"ver\">PR Review Lens v{}</div>", env!("CARGO_PKG_VERSION"))
         } else {
             String::new()
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_for_script_escapes_script_breakout() {
+        // A review body containing `</script>` must not close the inline script
+        // block, and `<`/`&` must not survive as elements or entities.
+        let body = r#"{"body":"x</script><img src=x onerror=alert(1)> & co"}"#;
+        let out = json_for_script(body);
+        assert!(!out.contains("</script>"), "literal close tag leaked: {out}");
+        assert!(!out.contains('<'), "raw '<' leaked: {out}");
+        assert!(!out.contains('>'), "raw '>' leaked: {out}");
+        assert!(!out.contains('&'), "raw '&' leaked: {out}");
+        assert!(out.contains("\\u003c/script\\u003e"), "expected \\u003c escaping: {out}");
+    }
+
+    #[test]
+    fn list_html_embeds_escaped_comment_json() {
+        let comments = r#"[{"body":"hi</script><script>evil()</script>"}]"#;
+        let html = list_html(comments, "t", false, "{}", false);
+        // The only `</script>` tokens are the three real closing tags.
+        assert_eq!(html.matches("</script>").count(), 3, "unexpected script close count");
+        assert!(!html.contains("<script>evil()"), "injected script survived");
+        assert!(html.contains("\\u003c/script\\u003e"), "comment body not escaped");
+    }
 }
