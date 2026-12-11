@@ -717,7 +717,7 @@ fn api_get(url: &str, remote_token: Option<&str>, info: &RemoteInfo) -> Result<S
         // documents for both hosts.
         req = req.header("Authorization", &format!("Bearer {tok}"));
     } else if host::secret_is_set(info.host.secret()) {
-        req = req.header("Authorization", &format!("{{{{secret:{}}}}}", info.host.secret()));
+        req = req.header("Authorization", &format!("Bearer {{{{secret:{}}}}}", info.host.secret()));
     }
     req = req.header("Accept", "application/json");
     let resp = host::fetch(&req)?;
@@ -1268,7 +1268,7 @@ impl PrReviewLens {
         if let Some(tok) = source.url_token.as_deref() {
             req = req.header("Authorization", &format!("Bearer {tok}"));
         } else if host::secret_is_set(TOKEN_GITCODE) {
-            req = req.header("Authorization", &format!("{{{{secret:{TOKEN_GITCODE}}}}}"));
+            req = req.header("Authorization", &format!("Bearer {{{{secret:{TOKEN_GITCODE}}}}}"));
         }
         req = req.header("Accept", "application/json").header("Content-Type", "application/json");
         let resp = host::fetch(&req)?;
@@ -1337,7 +1337,7 @@ impl PrReviewLens {
         if let Some(tok) = source.url_token.as_deref() {
             req = req.header("Authorization", &format!("Bearer {tok}"));
         } else if host::secret_is_set(TOKEN_GITCODE) {
-            req = req.header("Authorization", &format!("{{{{secret:{TOKEN_GITCODE}}}}}"));
+            req = req.header("Authorization", &format!("Bearer {{{{secret:{TOKEN_GITCODE}}}}}"));
         }
         req = req.header("Accept", "application/json").header("Content-Type", "application/json");
         match host::fetch(&req) {
@@ -1416,7 +1416,7 @@ impl PrReviewLens {
         if let Some(tok) = source.url_token.as_deref() {
             req = req.header("Authorization", &format!("Bearer {tok}"));
         } else if host::secret_is_set(TOKEN_GITCODE) {
-            req = req.header("Authorization", &format!("{{{{secret:{TOKEN_GITCODE}}}}}"));
+            req = req.header("Authorization", &format!("Bearer {{{{secret:{TOKEN_GITCODE}}}}}"));
         }
         req = req.header("Accept", "application/json").header("Content-Type", "application/json");
         match host::fetch(&req) {
@@ -1983,6 +1983,86 @@ register_plugin!(PrReviewLens, views, language_features);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    fn bearer_of(req: &openidea_plugin::HttpRequest) -> Option<&str> {
+        req.headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, value)| value.strip_prefix("Bearer "))
+    }
+
+    #[test]
+    fn raw_keychain_tokens_are_sent_with_bearer_scheme() {
+        // P2 regression: the host fills `{{secret:...}}` with the PAT verbatim;
+        // without this prefix a raw PAT is rejected by both host APIs.
+        let mock = MockHost::install().with_capabilities(&["secrets", "net:api.github.com", "net:api.gitcode.com"]);
+        mock.set_secret(TOKEN_GH, "gh_pat");
+        mock.set_secret(TOKEN_GITCODE, "gitcode_pat");
+        mock.on_fetch(|_| {
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"[]".to_vec(),
+            })
+        });
+        let info = RemoteInfo {
+            host: Host::GitHub,
+            owner: "o".into(),
+            repo: "r".into(),
+            url_token: None,
+        };
+        api_get("https://api.github.com/repos/o/r/pulls/42/comments", None, &info).unwrap();
+        assert_eq!(bearer_of(&mock.requests()[0]), Some("gh_pat"));
+
+        let gc = RemoteInfo { host: Host::GitCode, ..info };
+        api_get("https://api.gitcode.com/api/v5/repos/o/r/pulls/42/comments", None, &gc).unwrap();
+        assert_eq!(bearer_of(&mock.requests()[1]), Some("gitcode_pat"));
+    }
+
+    #[test]
+    fn set_source_migrated_url_token_is_sent_with_bearer_scheme() {
+        // P2 regression: set-source moves a URL token into the keychain and
+        // clears url_token before reload; that reload must still authenticate.
+        let mock = MockHost::install().with_capabilities(&[
+            "storage",
+            "secrets",
+            "net:api.gitcode.com",
+            "project.read",
+            "vcs.read",
+        ]);
+        mock.declare_secret(TOKEN_GITCODE);
+        mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+            root: "/project".into(),
+            branch: Some("pr-42".into()),
+            remotes: vec![("origin".into(), "https://gitcode.com/o/r.git".into())],
+            ..Default::default()
+        }]);
+        mock.on_fetch(|req| {
+            let auth = req
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .map(|(_, value)| value.as_str())
+                .unwrap_or("");
+            if auth == "Bearer SYNTHETIC_TOKEN" {
+                Ok(openidea_plugin::HttpResponse { status: 200, headers: Vec::new(), body: b"[]".to_vec() })
+            } else {
+                Ok(openidea_plugin::HttpResponse { status: 401, headers: Vec::new(), body: b"[]".to_vec() })
+            }
+        });
+        mock.answer_next_prompt(Some(&["https://oauth2:SYNTHETIC_TOKEN@gitcode.com/o/r/pulls/42"]));
+
+        let mut plugin = PrReviewLens::default();
+        let result = plugin.run_command("set-source", &mock.invocation(), None).unwrap().unwrap();
+        assert!(result.contains("Source set to"), "{result}");
+        assert!(result.contains("Loaded 0 review comments"), "{result}");
+        assert!(!result.contains("returned 401"), "{result}");
+        let saved: SavedState =
+            serde_json::from_str(mock.storage().get(&state_key()).unwrap().as_str()).unwrap();
+        assert_eq!(saved.source.as_ref().unwrap().url_token, None);
+        assert!(mock.requests().iter().all(|req| bearer_of(req) == Some("SYNTHETIC_TOKEN")));
+    }
 
     #[test]
     fn parses_branch_forms() {
