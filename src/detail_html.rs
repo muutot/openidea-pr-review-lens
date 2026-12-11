@@ -188,8 +188,6 @@ textarea:focus { border-color: var(--openidea-accent); box-shadow: 0 0 0 3px col
 .send { border-color: var(--openidea-accent); color: var(--openidea-accent); }
 .edit-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
 .edit-actions .action-btn { cursor: pointer; }
-.reply-to-btn { margin-left: auto; background: transparent; border: 1px solid var(--openidea-border); color: var(--openidea-fg-muted); border-radius: 5px; padding: 2px 8px; font: inherit; font-size: 0.8em; cursor: pointer; }
-.reply-to-btn:hover { color: var(--openidea-accent); border-color: var(--openidea-accent); }
 .send:hover:not(:disabled) { background: color-mix(in srgb, var(--openidea-accent) 12%, transparent); }
 .send:disabled { color: var(--openidea-fg-muted); border-color: var(--openidea-border); cursor: default; }
 "#;
@@ -200,19 +198,6 @@ const SCRIPT: &str = r#"
     openidea.postMessage(JSON.stringify({ type: type, text: text || "" }));
   };
   var ta = document.getElementById("reply-text");
-  // Reply to a specific reply: prefix the composer with @author.
-  Array.prototype.forEach.call(document.querySelectorAll(".reply-to-btn"), function (b) {
-    b.addEventListener("click", function () {
-      var ta2 = document.getElementById("reply-text");
-      if (!ta2) return;
-      var prefix = "@" + (b.getAttribute("data-author") || "") + " ";
-      if (!ta2.value) ta2.value = prefix;
-      else if (ta2.value.indexOf(prefix) !== 0) ta2.value = prefix + ta2.value;
-      ta2.focus();
-      ta2.setSelectionRange(ta2.value.length, ta2.value.length);
-      ta2.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-  });
   var btn = document.getElementById("reply-send");
   var sync = function () { if (btn) btn.disabled = !ta.value.trim(); };
   if (ta) {
@@ -272,10 +257,51 @@ const SCRIPT: &str = r#"
       if (t && t.value.trim()) send("edit", t.value);
     });
   });
+  var applyResolved = function (resolved, error) {
+    var badge = document.querySelector('#seg-0 .badges .badge:not(#outdated-badge)');
+    if (badge) {
+      badge.classList.toggle("resolved", resolved);
+      badge.textContent = resolved ? "resolved" : "open";
+    }
+    var old = document.getElementById("resolve");
+    var next = document.getElementById("unresolve");
+    var host = document.querySelector(".composer-actions");
+    if (host) {
+      if (old) old.remove();
+      if (next) next.remove();
+      var b = document.createElement("button");
+      b.id = resolved ? "unresolve" : "resolve";
+      b.className = "action-btn resolve-btn";
+      b.textContent = resolved ? "↺ Mark as unresolved" : "✓ Mark as resolved";
+      b.addEventListener("click", function () { send(resolved ? "unresolve" : "resolve"); });
+      host.insertBefore(b, document.getElementById("reply-send"));
+    }
+    if (error) {
+      var box = document.getElementById("resolve-error");
+      if (!box) {
+        box = document.createElement("div");
+        box.id = "resolve-error";
+        box.className = "error";
+        var thread = document.getElementById("seg-0");
+        if (thread && thread.nextSibling) thread.parentNode.insertBefore(box, thread.nextSibling);
+        else if (thread) thread.parentNode.appendChild(box);
+      }
+      var escaped = document.createElement("div");
+      escaped.textContent = error;
+      box.textContent = "";
+      box.appendChild(escaped);
+    } else {
+      var stale = document.getElementById("resolve-error");
+      if (stale) stale.remove();
+    }
+  };
   openidea.onMessage(function (text) {
     try {
       var m = JSON.parse(text);
       if (m.type === "cleared" && ta) { ta.value = ""; sync(); }
+      // The plugin updated the thread without reloading this frame: patch
+      // only the status badge and resolve button.
+      if (m.type === "resolved") applyResolved(!!m.resolved, m.error || "");
     } catch (e) {}
   });
 })();
@@ -302,7 +328,7 @@ pub fn detail_html(
             "<span class=\"badge{}\">{}</span>{}",
             if c.resolved { " resolved" } else { "" },
             if c.resolved { "resolved" } else { "open" },
-            if c.outdated { "<span class=\"badge outdated\">outdated</span>" } else { "" }
+            if c.outdated { "<span id=\"outdated-badge\" class=\"badge outdated\">outdated</span>" } else { "" }
         )
     };
     let mut replies = String::new();
@@ -310,11 +336,10 @@ pub fn detail_html(
         replies.push_str(&format!(
             "<div class=\"reply\" id=\"seg-{}\"><div class=\"card\">\
              <div class=\"card-head\"><span class=\"avatar\">{}</span><span class=\"who\">@{}</span>\
-             <span class=\"badge\">reply</span><button class=\"reply-to-btn\" data-author=\"{}\">Reply</button></div>\
+             <span class=\"badge\">reply</span></div>\
              <div class=\"card-body\">{}</div></div></div>",
             i + 1,
             esc(&initials(&r.author)),
-            esc(&r.author),
             esc(&r.author),
             md(r.body.trim()),
         ));
