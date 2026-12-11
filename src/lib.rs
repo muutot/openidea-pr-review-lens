@@ -1372,39 +1372,31 @@ impl PrReviewLens {
 
     /// Mark the currently open comment's discussion as resolved via GitCode's
     /// public v5 endpoint: PUT /pulls/{n}/comments/{discussion_id} {"resolved":true}
-    fn set_resolved(&mut self, resolved: bool) {
+    fn set_resolved(&mut self, resolved: bool) -> bool {
         let state = load_state();
         let source = match state.source.clone() {
             Some(s) => s,
-            None => {
-                self.reply_error = Some("no source repository".into());
-                host::refresh_view("comments");
-                return;
-            }
+            None => return false,
         };
         if source.host != Host::GitCode {
-            self.reply_error = Some("resolve is only supported for GitCode".into());
-            host::refresh_view("comments");
-            return;
+            return false;
         }
         let id = match self.showing_comment {
             Some(id) => id,
-            None => return,
+            None => return false,
         };
         let comments: Vec<Comment> =
             state.comments.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
         let c = match comments.iter().find(|c| c.comment_id == id) {
             Some(c) => c,
-            None => return,
+            None => return false,
         };
         if c.discussion_id.is_empty() {
-            self.reply_error = Some("comment has no discussion id".into());
-            host::refresh_view("comments");
-            return;
+            return false;
         }
         let pr = match state.pr {
             Some(n) => n,
-            None => return,
+            None => return false,
         };
         let url = format!(
             "{}/repos/{}/{}/pulls/{}/comments/{}",
@@ -1429,31 +1421,58 @@ impl PrReviewLens {
         req = req.header("Accept", "application/json").header("Content-Type", "application/json");
         match host::fetch(&req) {
             Ok(resp) if (200..300).contains(&resp.status) => {
-                // Update the cached thread's resolved state so the badge flips
-                // immediately without a reload. `outdated` (line moved) is a
-                // separate state and is left untouched.
-                if let Some(json) = state.comments.as_deref() {
-                    if let Ok(mut cs) = serde_json::from_str::<Vec<Comment>>(json) {
-                        if let Some(cc) = cs.iter_mut().find(|x| x.comment_id == id) {
-                            cc.resolved = resolved;
-                        }
-                        let mut s = state.clone();
-                        s.comments = serde_json::to_string(&cs).ok();
-                        save_state(&s);
-                    }
-                }
+                self.finish_resolved(id, resolved, None);
                 self.reply_error = None;
+                true
             }
             Ok(resp) => {
-                self.reply_error = Some(format!(
-                    "GitCode returned {}: {}",
-                    resp.status,
-                    resp.text().chars().take(200).collect::<String>()
-                ));
+                let error =
+                    format!("GitCode returned {}: {}", resp.status, resp.text().chars().take(200).collect::<String>());
+                self.finish_resolved(id, resolved, Some(error.clone()));
+                self.reply_error = Some(error);
+                true
             }
-            Err(e) => self.reply_error = Some(e.to_string()),
+            Err(e) => {
+                let error = e.to_string();
+                self.finish_resolved(id, resolved, Some(error.clone()));
+                self.reply_error = Some(error);
+                true
+            }
         }
-        host::refresh_view("comments");
+    }
+
+    fn notify_unavailable(&self, action: &str) {
+        let message = serde_json::json!({
+            "type": "resolved",
+            "resolved": false,
+            "error": format!("Cannot {action}: no selected GitCode discussion"),
+        });
+        let _ = host::post_view_message("comments", &message.to_string());
+    }
+
+    /// Apply a resolve result to the cached thread and tell the detail frame
+    /// what to change. A view refresh would reload the sandboxed iframe and
+    /// flash the whole panel, so the frame patches its own DOM instead.
+    fn finish_resolved(&self, id: u64, resolved: bool, error: Option<String>) {
+        if error.is_none() {
+            let state = load_state();
+            if let Some(json) = state.comments.as_deref() {
+                if let Ok(mut cs) = serde_json::from_str::<Vec<Comment>>(json) {
+                    if let Some(cc) = cs.iter_mut().find(|x| x.comment_id == id) {
+                        cc.resolved = resolved;
+                    }
+                    let mut s = state.clone();
+                    s.comments = serde_json::to_string(&cs).ok();
+                    save_state(&s);
+                }
+            }
+        }
+        let message = serde_json::json!({
+            "type": "resolved",
+            "resolved": resolved,
+            "error": error,
+        });
+        let _ = host::post_view_message("comments", &message.to_string());
     }
 
     /// Post the current draft, append it to the cached thread, and refresh the
@@ -1909,8 +1928,16 @@ impl Views for PrReviewLens {
                             let _ = host::open_url(&url);
                         }
                     }
-                    "resolve" => self.set_resolved(true),
-                    "unresolve" => self.set_resolved(false),
+                    "resolve" => {
+                        if !self.set_resolved(true) {
+                            self.notify_unavailable("mark as resolved");
+                        }
+                    }
+                    "unresolve" => {
+                        if !self.set_resolved(false) {
+                            self.notify_unavailable("mark as unresolved");
+                        }
+                    }
                     "open" => {
                         // Row clicked in the HTML list → open that comment's detail.
                         if let Ok(id) = msg.text.parse::<u64>() {
@@ -1919,7 +1946,23 @@ impl Views for PrReviewLens {
                         }
                     }
                     "reload" => {
-                        let _ = self.load();
+                        // The HTML list posts this message; unlike the native
+                        // button, it does not refresh the view on its own.
+                        // Save the freshly loaded comments and re-render so
+                        // the embedded `__COMMENTS__` JSON is rebuilt — the
+                        // iframe's script only reads it once at startup.
+                        match self.load() {
+                            Ok(msg) => host::set_status_item(
+                                "pr-review-lens",
+                                &openidea_plugin::StatusItem { text: msg.clone(), tooltip: Some(msg), command: None },
+                            ),
+                            Err(e) => host::notify(
+                                openidea_plugin::NotificationLevel::Error,
+                                "PR Review Lens",
+                                &format!("Reload failed: {e}"),
+                            ),
+                        }
+                        host::refresh_view("comments");
                     }
                     "filter" => {
                         // The HTML panel applies its own dropdown filter; keep
