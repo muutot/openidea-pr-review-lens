@@ -45,6 +45,22 @@ const SCRIPT: &str = r#"
   var all = window.__COMMENTS__ || [];
   var filter = "all";
   var sortCol = null, sortDesc = false;
+  var setComments = function (cs) { all = cs || []; renderRows(); };
+  var setFilter = function (f) {
+    filter = f || "all";
+    var btn = document.querySelector('[data-filter="' + filter + '"]');
+    var label = document.getElementById("filter-label");
+    if (label) label.textContent = btn ? btn.textContent : "All";
+    Array.prototype.forEach.call(document.getElementById("menu").querySelectorAll("button"), function (x) {
+      x.classList.toggle("sel", x === btn);
+    });
+    renderRows();
+  };
+  var setSort = function (s) {
+    sortCol = s && typeof s.column === "number" ? s.column : null;
+    sortDesc = !!(s && s.descending);
+    renderRows();
+  };
   // Column model — the single source of truth for order, title and width.
   var cols = [
     { key: "body",       title: "Comment", pct: 0.36 },
@@ -258,7 +274,8 @@ const SCRIPT: &str = r#"
       Array.prototype.forEach.call(menu.querySelectorAll("button"), function (x) { x.classList.remove("sel"); });
       b.classList.add("sel");
       menu.classList.remove("open");
-      renderRows();
+      setFilter(filter);
+      send("filter", filter);
     });
   });
   document.addEventListener("click", function () { menu.classList.remove("open"); });
@@ -278,6 +295,25 @@ const SCRIPT: &str = r#"
     v.textContent = v.textContent + " | doc=" + se.scrollHeight + " view=" + window.innerHeight +
       " body=" + document.body.scrollHeight;
   })();
+  var isList = !!document.getElementById("rows");
+  if (isList) {
+    openidea.onMessage(function (text) {
+      try {
+        var m = JSON.parse(text);
+        if (m.type === "list-comments") setComments(m.comments);
+        if (m.type === "list-filter") setFilter(m.filter);
+        if (m.type === "list-sort") setSort(m.sort);
+        if (m.type === "list-layout") {
+          window.__LAYOUT__ = m.layout;
+          applyLayout(); renderHead(); renderRows();
+        }
+        if (m.type === "status" && document.getElementById("filter-btn")) {
+          var label = document.getElementById("filter-label");
+          if (label) label.setAttribute("title", m.text || "");
+        }
+      } catch (e) {}
+    });
+  }
 })();
 "#;
 
@@ -286,7 +322,7 @@ const SCRIPT: &str = r#"
 /// JSON safe to embed inside an inline `<script>`: escaping `<` (as `\u003c`)
 /// and the JS line separators keeps a review body containing `</script>` from
 /// terminating the script block or injecting code through the frame bridge.
-fn json_for_script(json: &str) -> String {
+pub(crate) fn json_for_script(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     for c in json.chars() {
         match c {

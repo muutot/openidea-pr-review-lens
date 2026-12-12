@@ -52,6 +52,8 @@ https://github.com/l0ng-ai/openidea                    # 纯仓库（PR 仍按�
 
 clone / checkout PR 分支 → `vcs-changed` 事件触发自动加载；或运行命令 **PR Review Lens: Reload comments for this PR**。打开评论所在文件会自动贴。
 
+列表/详情面板通过 `openidea.postMessage` 做**局部更新**：Reload、排序、过滤、回复、编辑、resolve 都只 patch 已打开的 iframe，不再重建整份 HTML；只有列表 ↔ 详情切换、分支切换会重建面板结构。
+
 ### 在 PR 改动行上直接评论
 
 1. 运行 **Reload**（只在 Reload 时拉取 PR head 的 diff 并缓存，文件打开/侧边栏不联网）。
@@ -67,16 +69,28 @@ clone / checkout PR 分支 → `vcs-changed` 事件触发自动加载；或运�
 ## 限制（说实话）
 
 - **行号**：GitCode 用 `start_new_line`，GitHub 用 `line`。若 checkout 的是合并后代码而非 PR head，行号可能对不上——这是平台 review comment 的性质。
-- **GitCode 只拉第一页 100 条**评论。
+- **评论分页**：评论列表最多拉取 20 页（每页 100 条）；GitCode 行评论还需逐条 detail 请求。
+
 - **没在真 IDE 上对真实 PR 跑过端到端**：验证只到单测 + `openidea-plugin check`。需要你装了之后确认（真机验证会起应用，按你的规矩先问）。
 - **GitHub Enterprise / GitCode 私有化部署**：URL 写死公共 API，不支持。
 - **token 在 remote URL 里是明文**：这是你选的策略；注意别把带 token 的 remote 推到公开地方。
 
+## 代码结构
+
+`src/` 按职责组装，不再依赖三个巨型单文件：
+
+- `model/`：数据类型、remote/branch 解析、GitHub/GitCode payload 解析
+- `api/`：HTTP 与 PR 解析
+- `diff/`：PR head diff 解析与改动行缓存
+- `state/`：storage key、缓存状态、设置读取
+- `views/`：沙箱 HTML 列表/详情文档和局部 patch 协议
+- `plugin/`：host 入口，按 trait 再分成 `commands` / `language_features` / `views`
+
 ## 验证
 
 ```sh
-cargo test --manifest-path Cargo.toml    # 19 passed
-cargo build --target wasm32-unknown-unknown --release
+cargo test --manifest-path Cargo.toml    # 21 passed
+cargo build --target wasm32-wasip2 --release
 ```
 
-单测覆盖：分支解析、remote 解析（含 URL token）、源 URL/PR 链接解析、GitHub 评论解析、GitCode 评论解析（含对象型 diff_file）、Markdown hover、同行多评论合并、unified diff / GitCode patch 的改动行解析、PR head SHA 解析、两平台新建评论 payload。
+单测覆盖：分支解析、remote 解析（含 URL token）、源 URL/PR 链接解析、GitHub 评论解析、GitCode 评论解析（含对象型 diff_file）、Markdown hover、同行多评论合并、unified diff / GitCode patch 的改动行解析、PR head SHA 解析、两平台新建评论 payload、HTML 局部更新协议（无 iframe 重建、detail 数据注入与 JSON 转义）。

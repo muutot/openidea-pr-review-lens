@@ -5,7 +5,8 @@
 //! variables. All state exchange goes through `openidea.postMessage` /
 //! `openidea.onMessage` as JSON strings.
 
-use super::Comment;
+use crate::{Comment, Reply};
+use super::list::json_for_script;
 
 /// Escape text for HTML text nodes / attributes (quotes included).
 fn esc(s: &str) -> String {
@@ -197,6 +198,7 @@ const SCRIPT: &str = r#"
   var send = function (type, text) {
     openidea.postMessage(JSON.stringify({ type: type, text: text || "" }));
   };
+  var data = window.__DETAIL__ || { replies: [], resolved: false, error: "" };
   var ta = document.getElementById("reply-text");
   var btn = document.getElementById("reply-send");
   var sync = function () { if (btn) btn.disabled = !ta.value.trim(); };
@@ -208,36 +210,12 @@ const SCRIPT: &str = r#"
     sync();
   }
   if (btn) btn.addEventListener("click", function () { if (ta && ta.value.trim()) send("reply", ta.value); });
-  // Right-edge ruler: one mark per segment in this thread (main + replies).
-  // Clicking a mark scrolls that segment into view.
-  (function () {
-    var ruler = document.getElementById("ruler");
-    if (!ruler) return;
-    var segs = document.querySelectorAll('[id^="seg-"]');
-    if (!segs.length) return;
-    Array.prototype.forEach.call(segs, function (seg, i) {
-      var tick = document.createElement("div");
-      tick.className = "tick" + (i === 0 ? " current" : "");
-      var who = seg.querySelector(".who");
-      var body = seg.querySelector(".card-body");
-      tick.title = (who ? who.textContent : "Comment") + ": " +
-        (body ? body.textContent.slice(0, 60) : "");
-      tick.addEventListener("click", function () {
-        seg.scrollIntoView({ behavior: "smooth", block: "start" });
-      });
-      ruler.appendChild(tick);
-    });
-  })();
   var back = document.getElementById("back");
   if (back) back.addEventListener("click", function () { send("back"); });
   var go = document.getElementById("goto");
   if (go) go.addEventListener("click", function () { send("goto"); });
   var ob = document.getElementById("open-url");
   if (ob) ob.addEventListener("click", function () { send("open-url"); });
-  var rb = document.getElementById("resolve");
-  if (rb) rb.addEventListener("click", function () { send("resolve"); });
-  var ub = document.getElementById("unresolve");
-  if (ub) ub.addEventListener("click", function () { send("unresolve"); });
   // Links inside the iframe cannot navigate (sandbox/CSP); route them to the IDE.
   Array.prototype.forEach.call(document.querySelectorAll(".card-body a"), function (a) {
     a.addEventListener("click", function (e) { e.preventDefault(); send("open-link", a.getAttribute("href")); });
@@ -257,55 +235,164 @@ const SCRIPT: &str = r#"
       if (t && t.value.trim()) send("edit", t.value);
     });
   });
-  var applyResolved = function (resolved, error) {
-    var badge = document.querySelector('#seg-0 .badges .badge:not(#outdated-badge)');
+  // Data-driven patching: the host can update the thread, body or status
+  // without rebuilding the iframe (which would lose focus and scroll).
+  var esc = function (s) {
+    return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;")
+      .replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
+  };
+  var renderReplies = function () {
+    var host = document.getElementById("thread-replies");
+    if (!host) return;
+    host.innerHTML = (data.replies || []).join("");
+    // Keep the right-edge ruler in sync when replies arrive.
+    var ruler = document.getElementById("ruler");
+    if (!ruler) return;
+    ruler.innerHTML = "";
+    var segs = document.querySelectorAll('[id^="seg-"]');
+    Array.prototype.forEach.call(segs, function (seg, i) {
+      var tick = document.createElement("div");
+      tick.className = "tick" + (i === 0 ? " current" : "");
+      var who = seg.querySelector(".who");
+      var body = seg.querySelector(".card-body");
+      tick.title = (who ? who.textContent : "Comment") + ": " +
+        (body ? body.textContent.slice(0, 60) : "");
+      tick.addEventListener("click", function () {
+        seg.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+      ruler.appendChild(tick);
+    });
+  };
+  var renderBody = function () {
+    var body = document.getElementById("card-body");
+    // Never clobber an in-progress edit.
+    if (!body || body.querySelector("textarea")) return;
+    if (typeof data.bodyHtml === "string") body.innerHTML = data.bodyHtml;
+    if (typeof data.rawBody === "string") body.setAttribute("data-raw", data.rawBody);
+  };
+  var renderStatus = function () {
+    var badge = document.getElementById("status-badge");
     if (badge) {
-      badge.classList.toggle("resolved", resolved);
-      badge.textContent = resolved ? "resolved" : "open";
+      badge.classList.toggle("resolved", !!data.resolved);
+      badge.textContent = data.resolved ? "resolved" : "open";
     }
-    var old = document.getElementById("resolve");
-    var next = document.getElementById("unresolve");
-    var host = document.querySelector(".composer-actions");
-    if (host) {
-      if (old) old.remove();
-      if (next) next.remove();
-      var b = document.createElement("button");
-      b.id = resolved ? "unresolve" : "resolve";
-      b.className = "action-btn resolve-btn";
-      b.textContent = resolved ? "↺ Mark as unresolved" : "✓ Mark as resolved";
-      b.addEventListener("click", function () { send(resolved ? "unresolve" : "resolve"); });
-      host.insertBefore(b, document.getElementById("reply-send"));
-    }
-    if (error) {
-      var box = document.getElementById("resolve-error");
-      if (!box) {
-        box = document.createElement("div");
-        box.id = "resolve-error";
-        box.className = "error";
-        var thread = document.getElementById("seg-0");
-        if (thread && thread.nextSibling) thread.parentNode.insertBefore(box, thread.nextSibling);
-        else if (thread) thread.parentNode.appendChild(box);
-      }
+    var b = document.getElementById("resolve") || document.getElementById("unresolve");
+    if (!b) return;
+    b.id = data.resolved ? "unresolve" : "resolve";
+    b.textContent = data.resolved ? "↺ Mark as unresolved" : "✓ Mark as resolved";
+  };
+  var wireResolve = function (b) {
+    if (!b) return;
+    b.addEventListener("click", function () { send(data.resolved ? "unresolve" : "resolve"); });
+  };
+  wireResolve(document.getElementById("resolve"));
+  wireResolve(document.getElementById("unresolve"));
+  var renderError = function () {
+    var box = document.getElementById("detail-error");
+    if (!box) return;
+    var msg = data.error || "";
+    box.innerHTML = "";
+    box.style.display = msg ? "block" : "none";
+    if (msg) {
       var escaped = document.createElement("div");
-      escaped.textContent = error;
-      box.textContent = "";
+      escaped.textContent = msg;
       box.appendChild(escaped);
-    } else {
-      var stale = document.getElementById("resolve-error");
-      if (stale) stale.remove();
     }
   };
+  renderReplies(); renderStatus(); renderError();
+  var applyDetail = function (d) {
+    if (!d) return;
+    if (d.commentId && data.commentId && d.commentId !== data.commentId) return;
+    ["bodyHtml", "rawBody", "replies", "resolved", "error"].forEach(function (k) {
+      if (Object.prototype.hasOwnProperty.call(d, k)) data[k] = d[k];
+    });
+    renderBody(); renderReplies(); renderStatus(); renderError();
+  };
+  var applyReply = function (html, clearDraft) {
+    if (!html) return;
+    data.replies = (data.replies || []).concat([html]);
+    renderReplies();
+    if (clearDraft && ta) { ta.value = ""; sync(); }
+  };
+  var applyError = function (error) { data.error = error || ""; renderError(); };
   openidea.onMessage(function (text) {
     try {
       var m = JSON.parse(text);
       if (m.type === "cleared" && ta) { ta.value = ""; sync(); }
-      // The plugin updated the thread without reloading this frame: patch
-      // only the status badge and resolve button.
-      if (m.type === "resolved") applyResolved(!!m.resolved, m.error || "");
+      if (m.type === "detail") applyDetail(m.comment);
+      if (m.type === "reply-appended") applyReply(m.html, m.clearDraft);
+      if (m.type === "detail-error") applyError(m.error);
+      if (m.type === "body-updated") {
+        data.bodyHtml = m.html; data.rawBody = m.raw;
+        // The edit flow leaves a textarea in the body; the save result must
+        // replace it, while ordinary patches must not clobber an open editor.
+        var body = document.getElementById("card-body");
+        if (body && body.querySelector("textarea")) {
+          body.innerHTML = m.html; body.setAttribute("data-raw", m.raw);
+        } else renderBody();
+        applyError(m.error || "");
+      }
+      // Older resolve messages are still accepted by hosts with cached HTML.
+      if (m.type === "resolved") {
+        data.resolved = !!m.resolved;
+        data.error = m.error || "";
+        renderStatus(); renderError();
+      }
     } catch (e) {}
   });
 })();
 "#;
+
+/// JSON message that replaces the detail frame's mutable state in place.
+pub(crate) fn detail_patch(c: &Comment, error: Option<&str>) -> String {
+    serde_json::json!({
+        "type": "detail",
+        "comment": {
+            "commentId": c.comment_id,
+            "replies": c.replies.iter().enumerate().map(|(i, r)| reply_card(i + 1, r)).collect::<Vec<_>>(),
+            "bodyHtml": md(c.body.trim()),
+            "rawBody": c.body.trim(),
+            "resolved": c.resolved,
+            "error": error.unwrap_or_default(),
+        }
+    })
+    .to_string()
+}
+
+/// JSON message appending one reply card without rebuilding the detail frame.
+pub(crate) fn reply_appended_patch(index: usize, r: &Reply, clear_draft: bool) -> String {
+    serde_json::json!({
+        "type": "reply-appended",
+        "html": reply_card(index, r),
+        "clearDraft": clear_draft,
+    })
+    .to_string()
+}
+
+/// JSON message updating just the main comment body after an edit.
+pub(crate) fn body_updated_patch(body: &str, error: Option<&str>) -> String {
+    serde_json::json!({
+        "type": "body-updated",
+        "html": md(body.trim()),
+        "raw": body.trim(),
+        "error": error.unwrap_or_default(),
+    })
+    .to_string()
+}
+
+/// Build one reply card (`seg-N`) for the detail thread.
+fn reply_card(i: usize, r: &Reply) -> String {
+    format!(
+        "<div class=\"reply\" id=\"seg-{}\"><div class=\"card\">\
+         <div class=\"card-head\"><span class=\"avatar\">{}</span><span class=\"who\">@{}</span>\
+         <span class=\"badge\">reply</span></div>\
+         <div class=\"card-body\">{}</div></div></div>",
+        i,
+        esc(&initials(&r.author)),
+        esc(&r.author),
+        md(r.body.trim()),
+    )
+}
 
 /// Build the detail panel document body for one comment.
 pub fn detail_html(
@@ -321,33 +408,27 @@ pub fn detail_html(
     let location = if c.is_general { "PR conversation".to_owned() } else { esc(&format!("{}:{}", c.path, c.line)) };
     let author = esc(&c.author);
     let body_md = md(c.body.trim());
-    let status_badge = if c.is_general {
+    let status_span = if c.is_general {
         String::new()
     } else {
         format!(
-            "<span class=\"badge{}\">{}</span>{}",
+            "<span id=\"status-badge\" class=\"badge{}\">{}</span>",
             if c.resolved { " resolved" } else { "" },
-            if c.resolved { "resolved" } else { "open" },
-            if c.outdated { "<span id=\"outdated-badge\" class=\"badge outdated\">outdated</span>" } else { "" }
+            if c.resolved { "resolved" } else { "open" }
         )
+    };
+    let outdated_badge = if c.outdated && !c.is_general {
+        "<span id=\"outdated-badge\" class=\"badge outdated\">outdated</span>".to_owned()
+    } else {
+        String::new()
     };
     let mut replies = String::new();
     for (i, r) in c.replies.iter().enumerate() {
-        replies.push_str(&format!(
-            "<div class=\"reply\" id=\"seg-{}\"><div class=\"card\">\
-             <div class=\"card-head\"><span class=\"avatar\">{}</span><span class=\"who\">@{}</span>\
-             <span class=\"badge\">reply</span></div>\
-             <div class=\"card-body\">{}</div></div></div>",
-            i + 1,
-            esc(&initials(&r.author)),
-            esc(&r.author),
-            md(r.body.trim()),
-        ));
+        replies.push_str(&reply_card(i + 1, r));
     }
-    let error_html = match reply_error {
-        Some(e) => format!("<div class=\"error\">{}</div>", esc(e)),
-        None => String::new(),
-    };
+    let error_html = reply_error.unwrap_or_default();
+    let error_display = if error_html.is_empty() { "none" } else { "block" };
+    let raw_body = c.body.trim();
     let resolve_btn = if can_resolve && c.resolved {
         "<button id=\"unresolve\" class=\"action-btn resolve-btn\">↺ Mark as unresolved</button>".to_owned()
     } else if can_resolve {
@@ -399,13 +480,14 @@ pub fn detail_html(
            <div class=\"loc\">{location}</div>\
            <div class=\"card\" id=\"seg-0\">\
              <div class=\"card-head\"><span class=\"avatar\">{avatar}</span><span class=\"who\">@{author}</span>\
-               <div class=\"badges\">{status_badge}</div>{edit_btn}</div>\
+               <div class=\"badges\">{status_span}{outdated_badge}</div>{edit_btn}</div>\
              <div class=\"card-body\" id=\"card-body\" data-raw=\"{raw_body}\">{body_md}</div>\
            </div>\
-           {replies}\
-           {error_html}\
+           <div id=\"thread-replies\">{replies}</div>\
+           <div id=\"detail-error\" class=\"error\" style=\"display:{error_display}\">{error_html}</div>\
            {reply_box}\
          </div>\
+         <script>window.__DETAIL__ = {detail_js};</script>\
          <script>{SCRIPT}</script>",
         STYLE = STYLE,
         SCRIPT = SCRIPT,
@@ -414,16 +496,26 @@ pub fn detail_html(
         location = location,
         avatar = esc(&initials(&c.author)),
         author = author,
-        status_badge = status_badge,
+        status_span = status_span,
+        outdated_badge = outdated_badge,
+        error_html = esc(error_html),
+        error_display = error_display,
+        detail_js = json_for_script(&serde_json::json!({
+            "commentId": c.comment_id,
+            "replies": replies,
+            "bodyHtml": body_md,
+            "rawBody": raw_body,
+            "resolved": c.resolved,
+            "error": error_html,
+        }).to_string()),
         edit_btn = if is_mine {
             "<button id=\"edit\" class=\"action-btn\">✎ Edit</button>".to_owned()
         } else {
             String::new()
         },
-        raw_body = esc(c.body.trim()),
+        raw_body = esc(raw_body),
         body_md = body_md,
         replies = replies,
-        error_html = error_html,
         reply_box = reply_box,
         ruler_div = if show_ruler { "<div id=\"ruler\"></div>".to_owned() } else { String::new() },
         ver_html = if show_version {
