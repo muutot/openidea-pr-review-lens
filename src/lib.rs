@@ -618,6 +618,9 @@ struct SavedState {
     /// branch. Without this, switching branches silently shows stale comments.
     #[serde(default)]
     branch: Option<String>,
+    /// PR-head diff lines cached by Reload, used for the "+" gutter button.
+    #[serde(default)]
+    diff: Option<DiffCache>,
 }
 
 /// Current project root, when the call has a project context.
@@ -687,6 +690,127 @@ fn usize_setting(key: &str, default: usize) -> usize {
     host::setting_number(key).and_then(|n| (0.0..=10000.0).contains(&n).then_some(n as usize)).unwrap_or(default)
 }
 
+/// Changed lines of the PR head, cached during Reload so gutter actions and
+/// comment validation stay offline.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct DiffCache {
+    host: Host,
+    repo: String,
+    pr: u32,
+    head_sha: String,
+    files: Vec<ChangedFile>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ChangedFile {
+    path: String,
+    /// 1-based line numbers on the new (PR head) side.
+    lines: Vec<u32>,
+}
+
+/// Collect added lines from a unified diff, keyed by the new-side path.
+fn parse_unified_diff(diff: &str) -> BTreeMap<String, Vec<u32>> {
+    let mut files: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    let mut path: Option<String> = None;
+    let mut new_line: Option<u32> = None;
+    for raw in diff.lines() {
+        let line = raw.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let name = rest.split('\t').next().unwrap_or(rest).trim();
+            let name = name.strip_prefix("b/").unwrap_or(name);
+            path = (name != "/dev/null").then(|| name.trim_matches('"').to_owned());
+            new_line = None;
+            continue;
+        }
+        if line.starts_with("@@") {
+            if let Some(hunk) = line.split("@@").nth(1) {
+                let parts: Vec<&str> = hunk.trim().split_whitespace().collect();
+                new_line = parts
+                    .get(1)
+                    .and_then(|s| s.strip_prefix('+'))
+                    .and_then(|s| s.split(',').next())
+                    .and_then(|s| s.parse::<u32>().ok());
+            }
+            continue;
+        }
+        if !line.starts_with([' ', '+', '-']) || new_line.is_none() {
+            continue;
+        }
+        let Some(n) = new_line.as_mut() else { continue };
+        match line.as_bytes().first() {
+            Some(b'+') => {
+                if let Some(p) = &path {
+                    let lines = files.entry(p.clone()).or_default();
+                    if !lines.contains(n) {
+                        lines.push(*n);
+                    }
+                }
+                *n += 1;
+            }
+            Some(b'-') => {}
+            _ => *n += 1,
+        }
+    }
+    files
+}
+
+/// GitCode's PR files endpoint returns per-file `patch` objects with `diff`
+/// and `new_path` fields.
+fn parse_gitcode_files(json: &str) -> BTreeMap<String, Vec<u32>> {
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
+        return BTreeMap::new();
+    };
+    let mut files = BTreeMap::new();
+    for item in items {
+        let Some(patch) = item.get("patch") else { continue };
+        let Some(diff) = patch.get("diff").and_then(|d| d.as_str()) else { continue };
+        if patch.get("deleted_file").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let path = patch
+            .get("new_path")
+            .or_else(|| item.get("filename"))
+            .and_then(|p| p.as_str())
+            .unwrap_or_default();
+        if path.is_empty() {
+            continue;
+        }
+        let parsed = parse_unified_diff(&format!("+++ b/{path}\n{diff}"));
+        let lines: Vec<u32> = parsed.into_values().flatten().collect();
+        files.entry(path.to_owned()).or_insert_with(Vec::new).extend(lines);
+    }
+    files
+}
+
+/// Build the platform-specific JSON body for a new inline review comment.
+fn new_comment_payload(host: Host, head_sha: &str, path: &str, line: u32, body: &str) -> String {
+    let value = match host {
+        Host::GitHub => serde_json::json!({
+            "body": body,
+            "commit_id": head_sha,
+            "path": path,
+            "line": line,
+            "side": "RIGHT",
+        }),
+        Host::GitCode => serde_json::json!({
+            "body": body,
+            "path": path,
+            "position": line,
+            "position_type": "text",
+        }),
+    };
+    value.to_string()
+}
+
+fn parse_head_sha(json: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()?
+        .get("head")?
+        .get("sha")?
+        .as_str()
+        .map(str::to_owned)
+}
+
 /// Authors listed in the `ignoredAuthors` setting (comma-separated logins)
 /// are hidden from the review list. Exact, case-insensitive match — no
 /// guessing from a name: the host APIs give no reliable bot flag.
@@ -711,6 +835,10 @@ fn is_ignored_body(body: &str) -> bool {
 /// GET a host API endpoint. A URL-embedded token (GitCode) takes precedence;
 /// otherwise the host's keychain secret is used when set.
 fn api_get(url: &str, remote_token: Option<&str>, info: &RemoteInfo) -> Result<String, Error> {
+    api_get_accept(url, remote_token, info, "application/json")
+}
+
+fn api_get_accept(url: &str, remote_token: Option<&str>, info: &RemoteInfo, accept: &str) -> Result<String, Error> {
     let mut req = openidea_plugin::HttpRequest::get(url);
     if let Some(tok) = remote_token {
         // GitCode accepts PRIVATE-TOKEN and Bearer; use Bearer, which the API
@@ -719,10 +847,57 @@ fn api_get(url: &str, remote_token: Option<&str>, info: &RemoteInfo) -> Result<S
     } else if host::secret_is_set(info.host.secret()) {
         req = req.header("Authorization", &format!("Bearer {{{{secret:{}}}}}", info.host.secret()));
     }
-    req = req.header("Accept", "application/json");
+    req = req.header("Accept", accept);
     let resp = host::fetch(&req)?;
     if resp.status != 200 {
         return Err(Error::Invalid(format!("{} returned {}", info.host.label(), resp.status)));
+    }
+    Ok(resp.text())
+}
+
+/// Fetch the PR head diff so gutter "+" actions only appear on changed lines.
+fn fetch_diff_cache(info: &RemoteInfo, pr: u32) -> Result<DiffCache, Error> {
+    let base = format!("{}/repos/{}/{}/pulls/{pr}", info.host.api_base(), info.owner, info.repo);
+    let detail = api_get(&base, info.url_token.as_deref(), info)?;
+    let head_sha = parse_head_sha(&detail).ok_or_else(|| Error::Invalid("PR has no head commit".into()))?;
+    let parsed = match info.host {
+        Host::GitHub => {
+            let diff = api_get_accept(&base, info.url_token.as_deref(), info, "application/vnd.github.diff")?;
+            parse_unified_diff(&diff)
+        }
+        Host::GitCode => {
+            let files = api_get(&format!("{base}/files"), info.url_token.as_deref(), info)?;
+            parse_gitcode_files(&files)
+        }
+    };
+    Ok(DiffCache {
+        host: info.host,
+        repo: format!("{}/{}", info.owner, info.repo),
+        pr,
+        head_sha,
+        files: parsed
+            .into_iter()
+            .map(|(path, lines)| ChangedFile { path, lines })
+            .collect(),
+    })
+}
+
+fn api_post_json(url: &str, info: &RemoteInfo, body: &str) -> Result<String, Error> {
+    let mut req = openidea_plugin::HttpRequest::post(url, body.to_owned());
+    if let Some(tok) = info.url_token.as_deref() {
+        req = req.header("Authorization", &format!("Bearer {tok}"));
+    } else if host::secret_is_set(info.host.secret()) {
+        req = req.header("Authorization", &format!("Bearer {{{{secret:{}}}}}", info.host.secret()));
+    }
+    req = req.header("Accept", "application/json").header("Content-Type", "application/json");
+    let resp = host::fetch(&req)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(Error::Invalid(format!(
+            "{} returned {}: {}",
+            info.host.label(),
+            resp.status,
+            resp.text().chars().take(200).collect::<String>()
+        )));
     }
     Ok(resp.text())
 }
@@ -967,6 +1142,7 @@ impl PrReviewLens {
                 state.pr = None;
                 state.forced_pr = None;
                 state.branch = None;
+                state.diff = None;
             }
         }
         let info = match state.source.clone() {
@@ -989,6 +1165,19 @@ impl PrReviewLens {
             Some(n) => n,
             None => resolve_pr(&branch, &info)?
                 .ok_or_else(|| Error::Invalid(format!("no PR found for branch {branch:?}")))?,
+        };
+        // Changed lines are needed for the "+" gutter action. A diff failure is
+        // non-fatal: comments still load, just without new-comment buttons.
+        let diff = match fetch_diff_cache(&info, pr) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                host::notify(
+                    openidea_plugin::NotificationLevel::Warning,
+                    "PR Review Lens",
+                    &format!("Could not load PR diff: {e}"),
+                );
+                None
+            }
         };
         // Fetch every page of review comments (not just the first 100).
         let mut comments: Vec<Comment> = Vec::new();
@@ -1183,6 +1372,7 @@ impl PrReviewLens {
             me,
             repo_root: state.repo_root.clone(),
             branch: Some(branch),
+            diff,
         });
 
         let max = usize_setting("maxComments", 200);
@@ -1504,6 +1694,76 @@ impl PrReviewLens {
         host::refresh_view("comments");
     }
 
+    /// Post a new review comment on a line changed in the cached PR head diff.
+    fn add_comment(&mut self, arg: Option<&str>, ctx: &Invocation) -> Result<String, Error> {
+        let line = arg
+            .and_then(|a| a.parse::<u32>().ok())
+            .ok_or_else(|| Error::Invalid("no PR line selected".into()))?;
+        let path = ctx
+            .editor()
+            .map(|e| e.path())
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| Error::Invalid("no editor file".into()))?;
+        let state = load_state();
+        let source = state.source.clone().ok_or_else(|| Error::Invalid("no source repository".into()))?;
+        let pr = state.pr.ok_or_else(|| Error::Invalid("no PR loaded (run Reload first)".into()))?;
+        let diff = state.diff.as_ref().ok_or_else(|| Error::Invalid("no PR diff cached (run Reload first)".into()))?;
+        if diff.host != source.host || diff.pr != pr || diff.repo != format!("{}/{}", source.owner, source.repo) {
+            return Err(Error::Invalid("cached diff does not match this PR (run Reload first)".into()));
+        }
+        let file = diff
+            .files
+            .iter()
+            .find(|f| same_file(&f.path, &path))
+            .ok_or_else(|| Error::Invalid("file is not changed in this PR".into()))?;
+        if !file.lines.contains(&line) {
+            return Err(Error::Invalid("line is not changed in this PR".into()));
+        }
+        let Some(text) = host::input_multiline(&format!("Review comment on line {line}"), None)? else {
+            return Ok("Cancelled.".into());
+        };
+        let body = text.trim();
+        if body.is_empty() {
+            return Err(Error::Invalid("comment body cannot be empty".into()));
+        }
+        let url = format!(
+            "{}/repos/{}/{}/pulls/{}/comments",
+            source.host.api_base(),
+            source.owner,
+            source.repo,
+            pr
+        );
+        let payload = new_comment_payload(source.host, &diff.head_sha, &file.path, line, body);
+        let response = api_post_json(&url, &source, &payload)?;
+        // Append a local copy so the comment is visible without another reload.
+        let mut comment = Comment {
+            path: file.path.clone(),
+            line,
+            author: state.me.clone().unwrap_or_else(|| "you".into()),
+            body: body.to_owned(),
+            html_url: serde_json::from_str::<serde_json::Value>(&response)
+                .ok()
+                .and_then(|v| v.get("html_url").and_then(|s| s.as_str()).map(str::to_owned))
+                .unwrap_or_default(),
+            ..Comment::default()
+        };
+        comment.comment_id = serde_json::from_str::<serde_json::Value>(&response)
+            .ok()
+            .and_then(|v| v.get("id").and_then(|n| n.as_u64()).and_then(|n| u64::try_from(n).ok()))
+            .unwrap_or(0);
+        let mut comments: Vec<Comment> =
+            state.comments.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
+        comments.push(comment);
+        save_state(&SavedState { comments: serde_json::to_string(&comments).ok(), ..state });
+        host::refresh_view("comments");
+        host::notify(
+            openidea_plugin::NotificationLevel::Info,
+            "PR Review Lens",
+            &format!("Comment posted on line {line}."),
+        );
+        Ok(format!("Comment posted on line {line}."))
+    }
+
     fn clear(&self) {
         let _ = host::clear_decorations(SET);
         save_state(&SavedState::default());
@@ -1590,6 +1850,7 @@ impl Plugin for PrReviewLens {
                 let result = self.load()?;
                 Ok(Some(format!("Source set to {label}. {result}")))
             }
+            "add-comment" => self.add_comment(_arg, _ctx).map(Some),
             "show-comments" => {
                 let (path, line) = if let Some(arg) = _arg {
                     // Gutter click passes the line number as its argument.
@@ -1666,27 +1927,43 @@ impl Plugin for PrReviewLens {
 }
 
 impl LanguageFeatures for PrReviewLens {
-    /// One clickable gutter icon per line that has review comments.
+    /// Gutter actions: existing comments, plus a "+" on PR-head changed lines.
     fn gutter_actions(&mut self, doc: &Document) -> Vec<GutterAction> {
         let state = load_state();
-        let Some(json) = state.comments.as_deref() else { return Vec::new() };
-        let Ok(comments) = serde_json::from_str::<Vec<Comment>>(json) else { return Vec::new() };
+        let mut actions = Vec::new();
+        let comments: Vec<Comment> = state
+            .comments
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default();
         // Review comments use repo-relative paths; `doc.path` may be absolute.
         let mut lines: Vec<u32> =
             comments.into_iter().filter(|c| same_file(&c.path, &doc.path)).map(|c| c.line).collect();
         lines.sort_unstable();
         lines.dedup();
-        lines
-            .into_iter()
-            .map(|line| GutterAction {
-                // Comment lines are 1-based; GutterAction.line is 0-based.
-                line: line.saturating_sub(1),
-                icon: Some("icons/comment.svg".into()),
-                tooltip: "Review comments on this line".into(),
-                command: "show-comments".into(),
-                argument: Some(line.to_string()),
-            })
-            .collect()
+        actions.extend(lines.into_iter().map(|line| GutterAction {
+            // Comment lines are 1-based; GutterAction.line is 0-based.
+            line: line.saturating_sub(1),
+            icon: Some("icons/comment.svg".into()),
+            tooltip: "Review comments on this line".into(),
+            command: "show-comments".into(),
+            argument: Some(line.to_string()),
+        }));
+        if let Some(diff) = state.diff {
+            if let Some(file) = diff.files.iter().find(|f| same_file(&f.path, &doc.path)) {
+                let mut changed = file.lines.clone();
+                changed.sort_unstable();
+                changed.dedup();
+                actions.extend(changed.into_iter().map(|line| GutterAction {
+                    line: line.saturating_sub(1),
+                    icon: Some("icons/plus.svg".into()),
+                    tooltip: "Add review comment on this PR line".into(),
+                    command: "add-comment".into(),
+                    argument: Some(line.to_string()),
+                }));
+            }
+        }
+        actions
     }
 }
 
@@ -1984,6 +2261,67 @@ register_plugin!(PrReviewLens, views, language_features);
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
+
+    #[test]
+    fn parses_unified_diff_changed_lines() {
+        let diff = concat!(
+            "diff --git a/src/one.rs b/src/one.rs\n",
+            "--- a/src/one.rs\n",
+            "+++ b/src/one.rs\n",
+            "@@ -1,4 +1,5 @@\n",
+            " context\n",
+            "-old\n",
+            "+new\n",
+            "+another\n",
+            "@@ -20,2 +21,2 @@\n",
+            "-removed\n",
+            "+replacement\n",
+        );
+        let files = parse_unified_diff(diff);
+        assert_eq!(files.get("src/one.rs"), Some(&vec![2, 3, 21]));
+    }
+
+    #[test]
+    fn parses_gitcode_files_patch_objects() {
+        let json = serde_json::json!([{
+          "filename":"a.rs",
+          "patch":{
+            "diff":concat!("@@ -1,1 +1,2 @@\n", " old\n", "+added\n"),
+            "new_path":"a.rs","old_path":"a.rs"
+          }
+        }, {
+          "filename":"gone.rs",
+          "patch":{"diff":"@@ -1,1 +0,0 @@\n-old\n","new_path":"gone.rs","deleted_file":true}
+        }, {"filename":"bin.rs","patch":null}]).to_string();
+        let files = parse_gitcode_files(&json);
+        assert_eq!(files.get("a.rs"), Some(&vec![2]));
+        assert_eq!(files.get("gone.rs"), None);
+    }
+
+    #[test]
+    fn new_comment_payloads_match_each_host() {
+        let gh: serde_json::Value =
+            serde_json::from_str(&new_comment_payload(Host::GitHub, "abc123", "src/a.rs", 42, "  nit  ")).unwrap();
+        assert_eq!(gh["body"], "  nit  ");
+        assert_eq!(gh["commit_id"], "abc123");
+        assert_eq!(gh["path"], "src/a.rs");
+        assert_eq!(gh["line"], 42);
+        assert_eq!(gh["side"], "RIGHT");
+        assert!(gh.get("position").is_none());
+
+        let gc: serde_json::Value =
+            serde_json::from_str(&new_comment_payload(Host::GitCode, "ignored", "src/a.rs", 42, "nit")).unwrap();
+        assert_eq!(gc["position"], 42);
+        assert_eq!(gc["position_type"], "text");
+        assert_eq!(gc["path"], "src/a.rs");
+        assert!(gc.get("commit_id").is_none());
+    }
+
+    #[test]
+    fn parses_pr_head_sha() {
+        assert_eq!(parse_head_sha(r#"{"head":{"sha":"abc123"}}"#).as_deref(), Some("abc123"));
+        assert_eq!(parse_head_sha("{}"), None);
+    }
 
     fn bearer_of(req: &openidea_plugin::HttpRequest) -> Option<&str> {
         req.headers

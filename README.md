@@ -52,7 +52,17 @@ https://github.com/l0ng-ai/openidea                    # 纯仓库（PR 仍按�
 
 clone / checkout PR 分支 → `vcs-changed` 事件触发自动加载；或运行命令 **PR Review Lens: Reload comments for this PR**。打开评论所在文件会自动贴。
 
-命令：Reload / Clear / Set token / Set source repo / PR URL…。设置：Show resolved comments、Max comments per file。
+### 在 PR 改动行上直接评论
+
+1. 运行 **Reload**（只在 Reload 时拉取 PR head 的 diff 并缓存，文件打开/侧边栏不联网）。
+2. 打开改动的文件，真正被 PR 新增/修改的行左侧会出现绿色「+」gutter 按钮。
+3. 点击「+」→ 输入评论（多行，Ctrl/Cmd+Enter 确认）→ 发布为 GitHub/GitCode 的行级 review comment。
+
+- 行号始终按 **PR head** 计算，不受本地未提交改动影响；本地文件与 head 不一致时，行侧图标位置可能与 PR 上的行不完全对应。
+- 发布用与读取评论相同的 token 策略；GitHub PAT 需要该仓库的写权限（公开仓库也要 `public_repo` 及以上），匿名/只读 token 会被平台拒绝。
+- GitCode 的创建接口把 `position` 作为代码行号；目前按 PR head 的绝对新侧行号提交。
+
+命令：Reload / Clear / Set token / Set source repo / PR URL…、Show comments on this line、Add review comment on this line。设置：Show resolved comments、Max comments per file。
 
 ## 限制（说实话）
 
@@ -65,8 +75,8 @@ clone / checkout PR 分支 → `vcs-changed` 事件触发自动加载；或运�
 ## 验证
 
 ```sh
-cargo test --manifest-path plugins/official/pr-review-lens/Cargo.toml       # 6 passed
-cargo run -p ide-host --bin openidea-plugin -- check plugins/official/pr-review-lens  # ok
+cargo test --manifest-path Cargo.toml    # 19 passed
+cargo build --target wasm32-unknown-unknown --release
 ```
 
-7 个单测：分支解析、remote 解析（含 URL token）、源 URL/PR 链接解析、GitHub 评论解析、GitCode 评论解析（含对象型 diff_file）、Markdown hover、同行多评论合并。
+单测覆盖：分支解析、remote 解析（含 URL token）、源 URL/PR 链接解析、GitHub 评论解析、GitCode 评论解析（含对象型 diff_file）、Markdown hover、同行多评论合并、unified diff / GitCode patch 的改动行解析、PR head SHA 解析、两平台新建评论 payload。
