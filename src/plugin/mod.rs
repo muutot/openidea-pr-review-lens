@@ -1,3 +1,4 @@
+use openidea_plugin::language_features::GutterAction;
 use openidea_plugin::{Error, Invocation, host};
 use std::collections::BTreeMap;
 
@@ -23,9 +24,23 @@ pub struct PrReviewLens {
     reply_error: Option<String>,
     /// Column sort chosen by clicking a table header (path / time / author).
     sort: Option<openidea_plugin::views::TableSort>,
+    /// Gutter provider is called on every document change in agent sessions.
+    /// Cache by document path plus the raw cached comment/diff state.
+    gutter_root: Option<String>,
+    gutter_doc: Option<String>,
+    gutter_actions: Vec<GutterAction>,
 }
 
 impl PrReviewLens {
+    /// Agent sessions re-ask gutter actions on nearly every document version.
+    /// The fast path avoids even reading storage for an unchanged document;
+    /// mutating commands call `invalidate_gutter_cache()` explicitly.
+    fn invalidate_gutter_cache(&mut self) {
+        self.gutter_root = None;
+        self.gutter_doc = None;
+        self.gutter_actions.clear();
+    }
+
     /// All comments for the HTML list (path/line context + ignored filters),
     /// without the open_only filter — the HTML panel applies its own dropdown.
     fn listed_comments_for_html(&self) -> Vec<Comment> {
@@ -73,6 +88,7 @@ impl PrReviewLens {
     fn reload_from_view(&mut self) {
         match self.load() {
             Ok(msg) => {
+                self.invalidate_gutter_cache();
                 host::set_status_item(
                     "pr-review-lens",
                     &openidea_plugin::StatusItem { text: msg.clone(), tooltip: Some(msg), command: None },
@@ -539,16 +555,17 @@ impl PrReviewLens {
 
     /// Re-apply cached comments to one file without touching the network.
     fn apply_cached(&self, path: &str) {
+        // Inline markers are off by default. Check before touching storage:
+        // file-opened/editor-focused are hot paths in agent sessions, and a
+        // storage read + full JSON parse here can stall the IDE.
+        if !bool_setting("showInline", false) {
+            return;
+        }
         let state = load_state();
         let Some(json) = state.comments.as_deref() else { return };
         let Ok(comments) = serde_json::from_str::<Vec<Comment>>(json) else { return };
         // Line-end markers are off by default. Calling set_markdown_decorations
-        // on the event path even with an empty list is an IPC round-trip that
-        // can stall past the host's 5s event deadline → crash loop. Skip it
-        // entirely when inline markers are disabled.
-        if !bool_setting("showInline", false) {
-            return;
-        }
+        // on the event path with an empty list is an IPC round-trip; skip it.
         let max = usize_setting("maxComments", 200);
         let show_resolved = bool_setting("showResolved", true);
         let visible: Vec<Comment> = comments.into_iter().filter(|c| show_resolved || !c.resolved).collect();
@@ -672,6 +689,7 @@ impl PrReviewLens {
                 let mut saved = state.clone();
                 saved.comments = serde_json::to_string(&new_comments).ok();
                 save_state(&saved);
+                self.invalidate_gutter_cache();
                 self.reply_error = None;
                 let _ = host::post_view_message(
                     "comments",
@@ -772,7 +790,7 @@ impl PrReviewLens {
     /// Apply a resolve result to the cached thread and tell the detail frame
     /// what to change. A view refresh would reload the sandboxed iframe and
     /// flash the whole panel, so the frame patches its own DOM instead.
-    fn finish_resolved(&self, id: u64, resolved: bool, error: Option<String>) {
+    fn finish_resolved(&mut self, id: u64, resolved: bool, error: Option<String>) {
         if error.is_none() {
             let state = load_state();
             if let Some(json) = state.comments.as_deref() {
@@ -783,6 +801,7 @@ impl PrReviewLens {
                     let mut s = state.clone();
                     s.comments = serde_json::to_string(&cs).ok();
                     save_state(&s);
+                    self.invalidate_gutter_cache();
                     self.push_list_comments();
                 }
             }
@@ -824,6 +843,7 @@ impl PrReviewLens {
                 }
                 state.comments = serde_json::to_string(&comments).ok();
                 save_state(&state);
+                self.invalidate_gutter_cache();
             }
         }
         self.reply_error = None;
@@ -935,6 +955,7 @@ impl PrReviewLens {
             state.comments.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
         comments.push(comment);
         save_state(&SavedState { comments: serde_json::to_string(&comments).ok(), ..state });
+        self.invalidate_gutter_cache();
         // The list frame (if open) updates in place; no full HTML rebuild.
         self.push_list_comments();
         let msg = format!("Comment posted on line {line}.");
@@ -946,9 +967,10 @@ impl PrReviewLens {
         Ok(msg)
     }
 
-    fn clear(&self) {
+    fn clear(&mut self) {
         let _ = host::clear_decorations(SET);
         save_state(&SavedState::default());
+        self.invalidate_gutter_cache();
     }
 }
 

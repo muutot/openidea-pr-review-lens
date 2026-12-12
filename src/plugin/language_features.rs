@@ -4,6 +4,15 @@ use openidea_plugin::language_features::{Document, GutterAction, LanguageFeature
 impl LanguageFeatures for PrReviewLens {
     /// Gutter actions: existing comments, plus a "+" on PR-head changed lines.
     fn gutter_actions(&mut self, doc: &Document) -> Vec<GutterAction> {
+        // Agent sessions re-ask gutter actions on nearly every document
+        // version. Mutating commands invalidate this cache; for unchanged
+        // documents we can return without touching storage at all.
+        let root = current_root();
+        if self.gutter_root.as_deref() == root.as_deref()
+            && self.gutter_doc.as_deref() == Some(doc.path.as_str())
+        {
+            return self.gutter_actions.clone();
+        }
         let state = load_state();
         let mut actions = Vec::new();
         let comments: Vec<Comment> = state
@@ -24,7 +33,7 @@ impl LanguageFeatures for PrReviewLens {
             command: "show-comments".into(),
             argument: Some(line.to_string()),
         }));
-        if let Some(diff) = state.diff {
+        if let Some(diff) = &state.diff {
             if let Some(file) = diff.files.iter().find(|f| same_file(&f.path, &doc.path)) {
                 // Thousands of gutter actions are re-placed on every document
                 // change and make the editor gutter visibly jitter. Keep the
@@ -52,6 +61,9 @@ impl LanguageFeatures for PrReviewLens {
                 }));
             }
         }
+        self.gutter_root = root;
+        self.gutter_doc = Some(doc.path.clone());
+        self.gutter_actions = actions.clone();
         actions
     }
 }

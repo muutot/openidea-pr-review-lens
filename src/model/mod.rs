@@ -550,11 +550,13 @@ pub fn hover(c: &Comment) -> String {
 /// Build one Markdown decoration per comment line (0-based lines).
 pub fn decorations(comments: &[Comment], path: &str, max: usize) -> Vec<MarkdownDecoration> {
     let mut by_line: BTreeMap<u32, Vec<&Comment>> = BTreeMap::new();
+    let mut count = 0usize;
     for c in comments.iter().filter(|c| same_file(&c.path, path)) {
-        if max > 0 && by_line.values().map(|v| v.len()).sum::<usize>() >= max {
+        if max > 0 && count >= max {
             break;
         }
         by_line.entry(c.line.saturating_sub(1)).or_default().push(c);
+        count += 1;
     }
     by_line
         .into_iter()

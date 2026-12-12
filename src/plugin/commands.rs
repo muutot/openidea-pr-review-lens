@@ -4,7 +4,11 @@ use openidea_plugin::{Error, Event, Invocation, Plugin, host};
 impl Plugin for PrReviewLens {
     fn run_command(&mut self, id: &str, _ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
-            "reload" => self.load().map(Some),
+            "reload" => {
+                let result = self.load();
+                self.invalidate_gutter_cache();
+                result.map(Some)
+            }
             "clear" => {
                 self.clear();
                 Ok(Some("Cleared PR review comments.".into()))
@@ -44,6 +48,7 @@ impl Plugin for PrReviewLens {
                     me: me.or_else(|| state.me.clone()),
                     ..state
                 });
+                self.invalidate_gutter_cache();
                 match error {
                     Some(e) => Ok(Some(format!("Loaded replies for {n} comment(s); stopped early: {e}"))),
                     None => Ok(Some(format!("Loaded replies for {n} comment(s)."))),
@@ -79,6 +84,7 @@ impl Plugin for PrReviewLens {
                 });
                 // Load with the newly pinned source.
                 let result = self.load()?;
+                self.invalidate_gutter_cache();
                 Ok(Some(format!("Source set to {label}. {result}")))
             }
             "add-comment" => {
@@ -155,6 +161,7 @@ impl Plugin for PrReviewLens {
         });
         if vcs_event && branch_changed_since_cache() {
             let _ = self.load();
+            self.invalidate_gutter_cache();
             host::refresh_view("comments");
         }
         let last = events.iter().rev().find_map(|e| match e {

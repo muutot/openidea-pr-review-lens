@@ -1,5 +1,7 @@
 use crate::*;
 use openidea_plugin::mock::MockHost;
+use openidea_plugin::language_features::LanguageFeatures;
+use openidea_plugin::providers::Document;
 use openidea_plugin::views::{ViewEvent, Views};
 use openidea_plugin::{Plugin, Position, Range};
 
@@ -57,6 +59,36 @@ fn detail_html_carries_patch_state() {
     let value: serde_json::Value = serde_json::from_str(&patch).unwrap();
     assert_eq!(value["type"], "detail");
     assert_eq!(value["comment"]["replies"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn gutter_actions_cache_avoids_storage_on_same_document() {
+    let mock = MockHost::install();
+    let c = Comment {
+        path: "src/a.rs".into(),
+        line: 2,
+        author: "alice".into(),
+        body: "hi".into(),
+        ..Comment::default()
+    };
+    let saved = SavedState {
+        comments: serde_json::to_string(&[c]).ok(),
+        ..SavedState::default()
+    };
+    openidea_plugin::host::storage::set(&state_key(), &serde_json::to_string(&saved).unwrap()).unwrap();
+    let mut plugin = PrReviewLens::default();
+    let doc = Document {
+        path: "/project/src/a.rs".into(),
+        language: "rust".into(),
+        version: 1,
+        text: String::new(),
+    };
+    let first = plugin.gutter_actions(&doc);
+    assert!(!first.is_empty());
+    openidea_plugin::host::storage::delete(&state_key()).unwrap();
+    let second = plugin.gutter_actions(&doc);
+    assert_eq!(first, second, "same document must reuse cached gutter actions without storage access");
+    let _ = mock;
 }
 
 #[test]
