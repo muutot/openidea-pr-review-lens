@@ -30,6 +30,76 @@ fn view_events_patch_frames_without_full_refresh() {
 }
 
 #[test]
+fn resolve_failure_does_not_flip_the_detail_frame_state() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_secret(TOKEN_GITCODE, "gitcode_pat");
+    let comment = Comment {
+        path: "src/a.rs".into(),
+        line: 12,
+        author: "alice".into(),
+        body: "fix this".into(),
+        comment_id: 42,
+        discussion_id: "disc-1".into(),
+        ..Comment::default()
+    };
+    let saved = SavedState {
+        pr: Some(7),
+        comments: serde_json::to_string(&[comment]).ok(),
+        source: Some(RemoteInfo { host: Host::GitCode, owner: "o".into(), repo: "r".into(), url_token: None }),
+        ..SavedState::default()
+    };
+    openidea_plugin::host::storage::set(&state_key(), &serde_json::to_string(&saved).unwrap()).unwrap();
+    mock.on_fetch(|_| Ok(openidea_plugin::HttpResponse {
+        status: 500, headers: Vec::new(), body: b"server error".to_vec(),
+    }));
+
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    plugin.handle("comments", ViewEvent::Message(r#"{"type":"open","text":"42"}"#.into()), &inv).unwrap();
+    plugin.handle("comments", ViewEvent::Message(r#"{"type":"resolve","text":""}"#.into()), &inv).unwrap();
+
+    let msgs = mock.view_messages();
+    assert!(msgs.iter().any(|(_, m)| m.contains("detail-error") && m.contains("500")), "{msgs:?}");
+    assert!(!msgs.iter().any(|(_, m)| m.contains("\"resolved\"")), "{msgs:?}");
+    let after: SavedState =
+        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
+    let after: Vec<Comment> = serde_json::from_str(after.comments.as_deref().unwrap()).unwrap();
+    assert!(!after[0].resolved);
+}
+
+#[test]
+fn github_general_comment_endpoint_failure_is_reported() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.github.com", "project.read", "vcs.read",
+    ]);
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("pr-7".into()),
+        remotes: vec![("origin".into(), "https://github.com/o/r.git".into())],
+        ..Default::default()
+    }]);
+    mock.on_fetch(|req| {
+        let ok = req.url.contains("/pulls/7/comments") || req.url.contains("/repos/o/r/pulls/7");
+        if ok {
+            Ok(openidea_plugin::HttpResponse {
+                status: 200, headers: Vec::new(),
+                body: if req.url.contains("/pulls/7/comments") || req.url.contains("/reviews") { b"[]".to_vec() }
+                      else { br#"{"head":{"sha":"abc"}}"#.to_vec() },
+            })
+        } else {
+            Ok(openidea_plugin::HttpResponse { status: 403, headers: Vec::new(), body: b"forbidden".to_vec() })
+        }
+    });
+
+    let mut plugin = PrReviewLens::default();
+    let result = plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
+    assert!(result.contains("endpoint(s) failed") && result.contains("PR conversation comments"), "{result}");
+    assert!(mock.notifications().iter().any(|n| n.body.contains("PR conversation comments")));
+}
+
+#[test]
 fn detail_html_carries_patch_state() {
     let c = Comment {
         path: "src/a.rs".into(),

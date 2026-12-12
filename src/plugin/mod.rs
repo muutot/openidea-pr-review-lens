@@ -399,6 +399,16 @@ impl PrReviewLens {
         //   GitHub: GET /repos/{o}/{r}/issues/{n}/comments
         //   GitCode: /issues/{n}/comments returns 404 — use v4 discussions and
         //            take only non-system notes without a diff `position`.
+        let mut endpoint_failures = 0usize;
+        let mut first_failure: Option<String> = None;
+        let mut note_failure = |label: &str, e: &Error| {
+            endpoint_failures += 1;
+            let msg = format!("{label}: {e}");
+            if first_failure.is_none() {
+                first_failure = Some(msg.clone());
+            }
+            host::notify(openidea_plugin::NotificationLevel::Warning, "PR Review Lens", &msg);
+        };
         match info.host {
             Host::GitHub => {
                 for page in 1..=20 {
@@ -411,7 +421,10 @@ impl PrReviewLens {
                     );
                     let body = match api_get(&url, info.url_token.as_deref(), &info) {
                         Ok(b) => b,
-                        Err(_) => break,
+                        Err(e) => {
+                            note_failure("PR conversation comments", &e);
+                            break;
+                        }
                     };
                     let page_count = serde_json::from_str::<serde_json::Value>(&body)
                         .ok()
@@ -432,8 +445,9 @@ impl PrReviewLens {
                     info.repo,
                     pr
                 );
-                if let Ok(body) = api_get(&url, info.url_token.as_deref(), &info) {
-                    comments.extend(parse_reviews(&body));
+                match api_get(&url, info.url_token.as_deref(), &info) {
+                    Ok(body) => comments.extend(parse_reviews(&body)),
+                    Err(e) => note_failure("PR reviews", &e),
                 }
             }
             // GitCode's v5 /pulls/{n}/comments already returns BOTH diff_comment
@@ -556,12 +570,23 @@ impl PrReviewLens {
         let count = per_file.values().map(Vec::len).sum::<usize>();
         let reply_note =
             if reloaded_replies > 0 { format!(" + {reloaded_replies} reply threads") } else { String::new() };
+        let mut warnings = Vec::new();
         if detail_failures > 0 {
-            Ok(format!(
-                "Loaded {count} review comments{reply_note} from PR #{pr} ({detail_failures} detail lookups failed; paths may be missing)"
-            ))
-        } else {
+            warnings.push(format!("{detail_failures} detail lookups failed; paths may be missing"));
+        }
+        if endpoint_failures > 0 {
+            warnings.push(format!(
+                "{endpoint_failures} endpoint(s) failed; some comments may be missing{}",
+                first_failure.as_ref().map(|e| format!(" ({e})")).unwrap_or_default()
+            ));
+        }
+        if warnings.is_empty() {
             Ok(format!("Loaded {count} review comments{reply_note} from PR #{pr}"))
+        } else {
+            Ok(format!(
+                "Loaded {count} review comments{reply_note} from PR #{pr} ({})",
+                warnings.join("; ")
+            ))
         }
     }
 
@@ -772,21 +797,28 @@ impl PrReviewLens {
         req = req.header("Accept", "application/json").header("Content-Type", "application/json");
         match host::fetch(&req) {
             Ok(resp) if (200..300).contains(&resp.status) => {
-                self.finish_resolved(id, resolved, None);
+                self.finish_resolved(id, resolved);
                 self.reply_error = None;
                 true
             }
             Ok(resp) => {
                 let error =
                     format!("GitCode returned {}: {}", resp.status, resp.text().chars().take(200).collect::<String>());
-                self.finish_resolved(id, resolved, Some(error.clone()));
-                self.reply_error = Some(error);
+                // Failure: only surface the error. Never send a "resolved" patch
+                // that would flip the frame's badge/button to a state the host
+                // did not accept.
+                self.reply_error = Some(error.clone());
+                self.post_view_json(serde_json::json!({
+                    "type": "detail-error", "error": error,
+                }));
                 true
             }
             Err(e) => {
                 let error = e.to_string();
-                self.finish_resolved(id, resolved, Some(error.clone()));
-                self.reply_error = Some(error);
+                self.reply_error = Some(error.clone());
+                self.post_view_json(serde_json::json!({
+                    "type": "detail-error", "error": error,
+                }));
                 true
             }
         }
@@ -799,29 +831,28 @@ impl PrReviewLens {
         }));
     }
 
-    /// Apply a resolve result to the cached thread and tell the detail frame
-    /// what to change. A view refresh would reload the sandboxed iframe and
-    /// flash the whole panel, so the frame patches its own DOM instead.
-    fn finish_resolved(&mut self, id: u64, resolved: bool, error: Option<String>) {
-        if error.is_none() {
-            let state = load_state();
-            if let Some(json) = state.comments.as_deref() {
-                if let Ok(mut cs) = serde_json::from_str::<Vec<Comment>>(json) {
-                    if let Some(cc) = cs.iter_mut().find(|x| x.comment_id == id) {
-                        cc.resolved = resolved;
-                    }
-                    let mut s = state.clone();
-                    s.comments = serde_json::to_string(&cs).ok();
-                    save_state(&s);
-                    self.invalidate_gutter_cache();
-                    self.push_list_comments();
+    /// Apply a successful resolve result to the cached thread and tell the
+    /// detail frame what to change. A view refresh would reload the sandboxed
+    /// iframe and flash the whole panel; the frame patches its own DOM instead.
+    /// Failures are reported through detail-error only — never through this
+    /// function, which would flip the UI into a state the host rejected.
+    fn finish_resolved(&mut self, id: u64, resolved: bool) {
+        let state = load_state();
+        if let Some(json) = state.comments.as_deref() {
+            if let Ok(mut cs) = serde_json::from_str::<Vec<Comment>>(json) {
+                if let Some(cc) = cs.iter_mut().find(|x| x.comment_id == id) {
+                    cc.resolved = resolved;
                 }
+                let mut s = state.clone();
+                s.comments = serde_json::to_string(&cs).ok();
+                save_state(&s);
+                self.invalidate_gutter_cache();
+                self.push_list_comments();
             }
         }
         let message = serde_json::json!({
             "type": "resolved",
             "resolved": resolved,
-            "error": error,
         });
         let _ = host::post_view_message("comments", &message.to_string());
     }
