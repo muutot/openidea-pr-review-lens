@@ -29,7 +29,8 @@ pub use api::{
 pub use diff::{ChangedFile, DiffCache, parse_gitcode_files, parse_unified_diff};
 pub use model::{
     Comment, Host, RemoteInfo, Reply, decorations, gitcode_comment_id, hover, owner_repo, parse_comments,
-    parse_comments_for, parse_general_comments, parse_general_comments_gitcode, parse_gitcode_comments,
+    parse_comments_for, parse_comments_pages, parse_general_comments, parse_general_comments_gitcode,
+    parse_gitcode_comments,
     parse_reviews, parse_source_url, pr_from_branch, remote_info, same_file,
 };
 pub use plugin::PrReviewLens;

@@ -329,8 +329,13 @@ impl PrReviewLens {
                 None
             }
         };
-        // Fetch every page of review comments (not just the first 100).
+        // Fetch every page of review comments (not just the first 100). For
+        // GitHub, collect the raw JSON and parse once at the end: replies are
+        // grouped by their parent id, and a reply can land on a later page than
+        // the parent (e.g. after 100 earlier comments). Parsing page-by-page
+        // would silently drop those cross-page replies.
         let mut comments: Vec<Comment> = Vec::new();
+        let mut raw_pages: Vec<String> = Vec::new();
         for page in 1..=20 {
             let url = format!(
                 "{}/repos/{}/{}/pulls/{}/comments?per_page=100&page={page}",
@@ -344,11 +349,18 @@ impl PrReviewLens {
                 .ok()
                 .and_then(|v| v.as_array().map(|a| a.len()))
                 .unwrap_or(0);
-            comments.extend(parse_comments_for(info.host, &body));
+            if info.host == Host::GitHub {
+                raw_pages.push(body);
+            } else {
+                comments.extend(parse_comments_for(info.host, &body));
+            }
             task.report(page, None, None);
             if page_count < 100 {
                 break;
             }
+        }
+        if info.host == Host::GitHub {
+            comments.extend(parse_comments_pages(&raw_pages));
         }
         let mut detail_failures = 0usize;
         if info.host == Host::GitCode {

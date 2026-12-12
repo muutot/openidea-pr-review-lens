@@ -270,6 +270,22 @@ pub fn parse_comments(json: &str) -> Vec<Comment> {
         .collect()
 }
 
+/// Parse all pages of GitHub review comments at once so replies can be matched
+/// to parents that appeared on an earlier page.
+pub fn parse_comments_pages(pages: &[String]) -> Vec<Comment> {
+    let mut merged = String::from("[");
+    for (i, page) in pages.iter().enumerate() {
+        if i > 0 {
+            merged.push(',');
+        }
+        let trimmed = page.trim();
+        let inner = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(trimmed);
+        merged.push_str(inner);
+    }
+    merged.push(']');
+    parse_comments(&merged)
+}
+
 /// Parse ordinary PR conversation comments (`GET /issues/{n}/comments`).
 /// Same JSON shape as GhComment but without `path`/`line`; they become
 /// global comments the user can still read in the list and detail view.

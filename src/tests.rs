@@ -356,6 +356,17 @@ fn parses_github_comments() {
 }
 
 #[test]
+fn groups_github_replies_across_pages() {
+    let page1 = r#"[{"id":1,"path":"src/a.rs","line":12,"user":{"login":"alice"},"body":"review"}]"#;
+    let page2 = r#"[{"id":2,"in_reply_to_id":1,"path":null,"line":null,"user":{"login":"bob"},"body":"fixed later"}]"#;
+    let cs = parse_comments_pages(&[page1.to_owned(), page2.to_owned()]);
+    assert_eq!(cs.len(), 1, "reply must not become a standalone row");
+    assert_eq!(cs[0].comment_id, 1);
+    assert_eq!(cs[0].replies.len(), 1, "cross-page reply must be attached to its parent");
+    assert_eq!(cs[0].replies[0].body, "fixed later");
+}
+
+#[test]
 fn groups_github_replies_under_their_parent() {
     let json = r#"[
       {"id":1,"path":"src/a.rs","line":12,"user":{"login":"alice"},"body":"review","html_url":"u1"},
