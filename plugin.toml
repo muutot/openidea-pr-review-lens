@@ -1,10 +1,10 @@
 id = "muutot.pr-review-lens"
 name = "PR Review Lens"
-version = "1.1.1"
+version = "1.1.2"
 description = "Show GitHub/GitCode PR review comments as clickable gutter icons with a comment list dialog."
 authors = ["Muu"]
 license = "Apache-2.0"
-change-notes = "1.1.1 — patch comment list/detail frames in place via view messages instead of rebuilding the whole HTML on reload, sort, filter, reply, edit and resolve. 1.1.0 — add a gutter '+' on PR-changed lines to post inline review comments directly to GitHub/GitCode; fetch and cache PR head diff on Reload. 1.0.3 — send keychain PATs with the Bearer scheme on every API path, with regression coverage for raw secrets and set-source migration. 1.0.2 — remove the duplicate Reply button and refresh the HTML comment list immediately on Reload. 1.0.1 — fix the shipped manifest (register the comments view, show-comments/load-replies commands, gutter-actions provider and marker icons) and escape embedded JSON in the list page. 1.0.0 — major release: HTML comment list with sortable/reorderable/resizable columns, per-comment detail view with replies, right-edge comment ruler, resolve/unresolve, author/phrase filters, branch-aware isolation and auto-reload on checkout. 0.2.0 — gutter icons. 0.1.0 — first release."
+change-notes = "1.1.2 — serialize initial detail replies as a JSON array so patch handlers register on threads that already have replies. 1.1.1 — patch comment list/detail frames in place via view messages instead of rebuilding the whole HTML on reload, sort, filter, reply, edit and resolve. 1.1.0 — add a gutter '+' on PR-changed lines to post inline review comments directly to GitHub/GitCode; fetch and cache PR head diff on Reload. 1.0.3 — send keychain PATs with the Bearer scheme on every API path, with regression coverage for raw secrets and set-source migration. 1.0.2 — remove the duplicate Reply button and refresh the HTML comment list immediately on Reload. 1.0.1 — fix the shipped manifest (register the comments view, show-comments/load-replies commands, gutter-actions provider and marker icons) and escape embedded JSON in the list page. 1.0.0 — major release: HTML comment list with sortable/reorderable/resizable columns, per-comment detail view with replies, right-edge comment ruler, resolve/unresolve, author/phrase filters, branch-aware isolation and auto-reload on checkout. 0.2.0 — gutter icons. 0.1.0 — first release."
 categories = ["vcs", "tools"]
 engines.openidea = "^1.18"
 wasm = "dist/plugin.wasm"

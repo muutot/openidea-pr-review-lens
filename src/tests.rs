@@ -44,6 +44,15 @@ fn detail_html_carries_patch_state() {
     assert!(html.contains("reply-appended"), "frame must accept appended replies");
     assert_eq!(html.matches("</script>").count(), 2, "comment body must not break out of script");
     assert!(html.contains("\\u003c/script\\u003e"), "body escaped in embedded JSON");
+    let marker = "window.__DETAIL__ = ";
+    let start = html.find(marker).unwrap() + marker.len();
+    let end = html[start..].find(";</script>").unwrap() + start;
+    let initial: serde_json::Value = serde_json::from_str(&html[start..end]).unwrap();
+    assert!(
+        initial["replies"].is_array(),
+        "initial replies must be an array so renderReplies().join() works: {initial}"
+    );
+    assert_eq!(initial["replies"].as_array().unwrap().len(), 1);
     let patch = detail_html::detail_patch(&c, None);
     let value: serde_json::Value = serde_json::from_str(&patch).unwrap();
     assert_eq!(value["type"], "detail");

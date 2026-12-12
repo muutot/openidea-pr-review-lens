@@ -423,8 +423,9 @@ pub fn detail_html(
         String::new()
     };
     let mut replies = String::new();
-    for (i, r) in c.replies.iter().enumerate() {
-        replies.push_str(&reply_card(i + 1, r));
+    let reply_cards: Vec<String> = c.replies.iter().enumerate().map(|(i, r)| reply_card(i + 1, r)).collect();
+    for card in &reply_cards {
+        replies.push_str(card);
     }
     let error_html = reply_error.unwrap_or_default();
     let error_display = if error_html.is_empty() { "none" } else { "block" };
@@ -502,7 +503,7 @@ pub fn detail_html(
         error_display = error_display,
         detail_js = json_for_script(&serde_json::json!({
             "commentId": c.comment_id,
-            "replies": replies,
+            "replies": reply_cards,
             "bodyHtml": body_md,
             "rawBody": raw_body,
             "resolved": c.resolved,
