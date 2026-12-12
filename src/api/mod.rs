@@ -37,6 +37,35 @@ pub fn parse_head_sha(json: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Parsed ignore filters, read once per list render instead of per comment.
+#[derive(Default)]
+pub struct IgnoreFilters {
+    authors: Vec<String>,
+    phrases: Vec<String>,
+}
+
+impl IgnoreFilters {
+    pub fn load() -> Self {
+        let authors = host::setting_string("ignoredAuthors")
+            .map(|s| s.split(',').map(|n| n.trim().to_ascii_lowercase()).filter(|n| !n.is_empty()).collect())
+            .unwrap_or_default();
+        let phrases = host::setting_string("ignoredPhrases")
+            .map(|s| s.split(',').map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        Self { authors, phrases }
+    }
+
+    pub fn ignores_author(&self, author: &str) -> bool {
+        let a = author.trim().to_ascii_lowercase();
+        self.authors.iter().any(|n| n == &a)
+    }
+
+    pub fn ignores_body(&self, body: &str) -> bool {
+        let b = body.trim().to_ascii_lowercase();
+        self.phrases.iter().any(|p| p == &b)
+    }
+}
+
 /// Authors listed in the `ignoredAuthors` setting (comma-separated logins)
 /// are hidden from the review list. Exact, case-insensitive match — no
 /// guessing from a name: the host APIs give no reliable bot flag.
@@ -46,9 +75,9 @@ pub fn is_ignored_author(author: &str) -> bool {
     list.split(',').any(|n| n.trim().to_ascii_lowercase() == a)
 }
 
-/// Comments whose body contains any configured phrase (comma-separated in
-/// `ignoredPhrases`) are hidden — e.g. `/lgtm`, `/approve`, `compile`. No
-/// phrases are built in; an empty setting hides nothing.
+/// Comments whose body **equals** any configured phrase (comma-separated in
+/// `ignoredPhrases`) are hidden — e.g. `/lgtm`, `/approve`, `compile`.
+/// No phrases are built in; an empty setting hides nothing.
 pub fn is_ignored_body(body: &str) -> bool {
     let Some(list) = host::setting_string("ignoredPhrases") else { return false };
     let b = body.trim().to_ascii_lowercase();
@@ -58,6 +87,19 @@ pub fn is_ignored_body(body: &str) -> bool {
     })
 }
 
+/// Attach the host's Bearer credential to a request. A URL-embedded token
+/// (GitCode) takes precedence; otherwise the host's keychain secret is used
+/// when set. This is the single place that knows the host's auth convention.
+pub fn authorized(mut req: openidea_plugin::HttpRequest, info: &RemoteInfo, remote_token: Option<&str>) -> openidea_plugin::HttpRequest {
+    if let Some(tok) = remote_token.or(info.url_token.as_deref()) {
+        // Both hosts document Bearer; GitCode also accepts PRIVATE-TOKEN.
+        req = req.header("Authorization", &format!("Bearer {tok}"));
+    } else if host::secret_is_set(info.host.secret()) {
+        req = req.header("Authorization", &format!("Bearer {{{{secret:{}}}}}", info.host.secret()));
+    }
+    req
+}
+
 /// GET a host API endpoint. A URL-embedded token (GitCode) takes precedence;
 /// otherwise the host's keychain secret is used when set.
 pub fn api_get(url: &str, remote_token: Option<&str>, info: &RemoteInfo) -> Result<String, Error> {
@@ -65,18 +107,15 @@ pub fn api_get(url: &str, remote_token: Option<&str>, info: &RemoteInfo) -> Resu
 }
 
 fn api_get_accept(url: &str, remote_token: Option<&str>, info: &RemoteInfo, accept: &str) -> Result<String, Error> {
-    let mut req = openidea_plugin::HttpRequest::get(url);
-    if let Some(tok) = remote_token {
-        // GitCode accepts PRIVATE-TOKEN and Bearer; use Bearer, which the API
-        // documents for both hosts.
-        req = req.header("Authorization", &format!("Bearer {tok}"));
-    } else if host::secret_is_set(info.host.secret()) {
-        req = req.header("Authorization", &format!("Bearer {{{{secret:{}}}}}", info.host.secret()));
-    }
-    req = req.header("Accept", accept);
+    let req = authorized(openidea_plugin::HttpRequest::get(url), info, remote_token).header("Accept", accept);
     let resp = host::fetch(&req)?;
-    if resp.status != 200 {
-        return Err(Error::Invalid(format!("{} returned {}", info.host.label(), resp.status)));
+    if !(200..300).contains(&resp.status) {
+        return Err(Error::Invalid(format!(
+            "{} returned {}: {}",
+            info.host.label(),
+            resp.status,
+            resp.text().chars().take(200).collect::<String>()
+        )));
     }
     Ok(resp.text())
 }
@@ -109,13 +148,9 @@ pub fn fetch_diff_cache(info: &RemoteInfo, pr: u32) -> Result<DiffCache, Error> 
 }
 
 pub fn api_post_json(url: &str, info: &RemoteInfo, body: &str) -> Result<String, Error> {
-    let mut req = openidea_plugin::HttpRequest::post(url, body.to_owned());
-    if let Some(tok) = info.url_token.as_deref() {
-        req = req.header("Authorization", &format!("Bearer {tok}"));
-    } else if host::secret_is_set(info.host.secret()) {
-        req = req.header("Authorization", &format!("Bearer {{{{secret:{}}}}}", info.host.secret()));
-    }
-    req = req.header("Accept", "application/json").header("Content-Type", "application/json");
+    let req = authorized(openidea_plugin::HttpRequest::post(url, body.to_owned()), info, None)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json");
     let resp = host::fetch(&req)?;
     if !(200..300).contains(&resp.status) {
         return Err(Error::Invalid(format!(

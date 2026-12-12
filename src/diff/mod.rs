@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::model::Host;
 
@@ -21,6 +21,7 @@ pub struct ChangedFile {
 /// Collect added lines from a unified diff, keyed by the new-side path.
 pub fn parse_unified_diff(diff: &str) -> BTreeMap<String, Vec<u32>> {
     let mut files: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    let mut seen: HashSet<(String, u32)> = HashSet::new();
     let mut path: Option<String> = None;
     let mut new_line: Option<u32> = None;
     for raw in diff.lines() {
@@ -50,9 +51,8 @@ pub fn parse_unified_diff(diff: &str) -> BTreeMap<String, Vec<u32>> {
         match line.as_bytes().first() {
             Some(b'+') => {
                 if let Some(p) = &path {
-                    let lines = files.entry(p.clone()).or_default();
-                    if !lines.contains(n) {
-                        lines.push(*n);
+                    if seen.insert((p.clone(), *n)) {
+                        files.entry(p.clone()).or_default().push(*n);
                     }
                 }
                 *n += 1;

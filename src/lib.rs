@@ -23,8 +23,8 @@ mod views;
 mod tests;
 
 pub use api::{
-    TOKEN_GH, TOKEN_GITCODE, api_get, api_post_json, fetch_diff_cache, is_ignored_author, is_ignored_body,
-    new_comment_payload, parse_head_sha, resolve_pr,
+    TOKEN_GH, TOKEN_GITCODE, IgnoreFilters, api_get, api_post_json, authorized, fetch_diff_cache,
+    is_ignored_author, is_ignored_body, new_comment_payload, parse_head_sha, resolve_pr,
 };
 pub use diff::{ChangedFile, DiffCache, parse_gitcode_files, parse_unified_diff};
 pub use model::{

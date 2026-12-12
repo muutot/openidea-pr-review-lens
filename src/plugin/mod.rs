@@ -45,6 +45,7 @@ impl PrReviewLens {
     /// without the open_only filter — the HTML panel applies its own dropdown.
     fn listed_comments_for_html(&self) -> Vec<Comment> {
         let state = load_state();
+        let ignore = IgnoreFilters::load();
         let comments: Vec<Comment> =
             state.comments.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
         comments
@@ -53,8 +54,8 @@ impl PrReviewLens {
                 Some(path) => same_file(&c.path, path) && self.showing_line.is_none_or(|l| c.line == l),
                 None => true,
             })
-            .filter(|c| !is_ignored_author(&c.author))
-            .filter(|c| !is_ignored_body(&c.body))
+            .filter(|c| !ignore.ignores_author(&c.author))
+            .filter(|c| !ignore.ignores_body(&c.body))
             .collect()
     }
 
@@ -112,6 +113,7 @@ impl PrReviewLens {
     /// index always maps to the comment the user sees.
     fn listed_comments(&self) -> Vec<Comment> {
         let state = load_state();
+        let ignore = IgnoreFilters::load();
         let comments: Vec<Comment> =
             state.comments.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
         let mut listed: Vec<Comment> = comments
@@ -121,8 +123,8 @@ impl PrReviewLens {
                 None => true,
             })
             .filter(|c| !self.open_only || (!c.is_general && !c.resolved))
-            .filter(|c| !is_ignored_author(&c.author))
-            .filter(|c| !is_ignored_body(&c.body))
+            .filter(|c| !ignore.ignores_author(&c.author))
+            .filter(|c| !ignore.ignores_body(&c.body))
             .collect();
         // Columns: 1=Author, 2=Path, 3=Line, 4=Time. Default is path+line.
         // Path and Line both sort by the composite (path, line) key: the line
@@ -631,7 +633,7 @@ impl PrReviewLens {
         if self.reply_draft.trim().is_empty() {
             return Err(Error::Invalid("write a reply first".into()));
         }
-        let (owner, repo) = (source.owner, source.repo);
+        let (owner, repo) = (source.owner.clone(), source.repo.clone());
         let pr = state.pr.ok_or_else(|| Error::Invalid("no PR".into()))?;
         let url = format!(
             "{}/repos/{}/{}/pulls/{}/discussions/{}/comments",
@@ -642,13 +644,9 @@ impl PrReviewLens {
             c.discussion_id
         );
         let body = serde_json::json!({ "body": self.reply_draft.trim() }).to_string();
-        let mut req = openidea_plugin::HttpRequest::post(&url, body);
-        if let Some(tok) = source.url_token.as_deref() {
-            req = req.header("Authorization", &format!("Bearer {tok}"));
-        } else if host::secret_is_set(TOKEN_GITCODE) {
-            req = req.header("Authorization", &format!("Bearer {{{{secret:{TOKEN_GITCODE}}}}}"));
-        }
-        req = req.header("Accept", "application/json").header("Content-Type", "application/json");
+        let req = authorized(openidea_plugin::HttpRequest::post(&url, body), &source, None)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json");
         let resp = host::fetch(&req)?;
         if !(200..300).contains(&resp.status) {
             return Err(Error::Invalid(format!(
@@ -703,18 +701,18 @@ impl PrReviewLens {
             c.comment_id
         );
         let payload = serde_json::json!({ "body": body.trim() }).to_string();
-        let mut req = openidea_plugin::HttpRequest {
-            method: "PATCH".into(),
-            url,
-            body: Some(payload.into_bytes()),
-            ..Default::default()
-        };
-        if let Some(tok) = source.url_token.as_deref() {
-            req = req.header("Authorization", &format!("Bearer {tok}"));
-        } else if host::secret_is_set(TOKEN_GITCODE) {
-            req = req.header("Authorization", &format!("Bearer {{{{secret:{TOKEN_GITCODE}}}}}"));
-        }
-        req = req.header("Accept", "application/json").header("Content-Type", "application/json");
+        let req = authorized(
+            openidea_plugin::HttpRequest {
+                method: "PATCH".into(),
+                url,
+                body: Some(payload.into_bytes()),
+                ..Default::default()
+            },
+            &source,
+            None,
+        )
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json");
         let body_text = body.trim().to_owned();
         match host::fetch(&req) {
             Ok(resp) if (200..300).contains(&resp.status) => {
@@ -783,18 +781,18 @@ impl PrReviewLens {
             c.discussion_id
         );
         let body = format!(r#"{{"resolved":{}}}"#, resolved);
-        let mut req = openidea_plugin::HttpRequest {
-            method: "PUT".into(),
-            url: url.clone(),
-            body: Some(body.into_bytes()),
-            ..Default::default()
-        };
-        if let Some(tok) = source.url_token.as_deref() {
-            req = req.header("Authorization", &format!("Bearer {tok}"));
-        } else if host::secret_is_set(TOKEN_GITCODE) {
-            req = req.header("Authorization", &format!("Bearer {{{{secret:{TOKEN_GITCODE}}}}}"));
-        }
-        req = req.header("Accept", "application/json").header("Content-Type", "application/json");
+        let req = authorized(
+            openidea_plugin::HttpRequest {
+                method: "PUT".into(),
+                url: url.clone(),
+                body: Some(body.into_bytes()),
+                ..Default::default()
+            },
+            &source,
+            None,
+        )
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json");
         match host::fetch(&req) {
             Ok(resp) if (200..300).contains(&resp.status) => {
                 self.finish_resolved(id, resolved);
