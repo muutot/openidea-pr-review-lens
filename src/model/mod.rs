@@ -415,6 +415,24 @@ pub fn parse_general_comments_gitcode(json: &str) -> Vec<Comment> {
     out
 }
 
+/// GitCode's `diff_file` is documented as a string but some responses wrap it
+/// in an object (`{"path": ...}`); accept both.
+fn diff_file<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Object(m) => m
+            .get("path")
+            .or_else(|| m.get("new_path"))
+            .and_then(|s| s.as_str())
+            .map(str::to_owned),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct GcComment {
     #[serde(default)]
@@ -427,6 +445,10 @@ struct GcComment {
     user: GcUser,
     #[serde(default, rename = "comment_type")]
     comment_type: String,
+    #[serde(default, rename = "diff_file", deserialize_with = "diff_file")]
+    diff_file: Option<String>,
+    #[serde(default, rename = "diff_position")]
+    diff_position: Option<GcPosition>,
     #[serde(default, rename = "is_outdated")]
     is_outdated: bool,
     #[serde(default)]
@@ -435,8 +457,14 @@ struct GcComment {
     created_at: String,
 }
 
-/// Single-comment detail (`GET /pulls/comments/{id}`) carries the file path and
-/// the authoritative line in `position`. The list endpoint omits both.
+#[derive(Debug, Deserialize)]
+struct GcPosition {
+    #[serde(default, rename = "start_new_line")]
+    start_new_line: Option<u32>,
+}
+
+/// Single-comment detail (`GET /pulls/comments/{id}`) is the fallback when
+/// the list endpoint omits `diff_file`/`diff_position`.
 #[derive(Debug, Deserialize)]
 struct GcDetail {
     #[serde(default)]
@@ -466,9 +494,11 @@ struct GcUser {
 }
 
 /// Parse the GitCode `GET /pulls/{n}/comments` list. `diff_comment` items are
-/// line comments (no path in the list — `parse_gitcode_detail` fills it later);
-/// `pr_comment` items are ordinary PR discussion notes, kept as general
-/// comments. Both are returned so nothing is silently dropped.
+/// line comments. Where the list carries `diff_file`/`diff_position`, path and
+/// line are filled immediately so `load` can skip the per-comment detail
+/// request; otherwise `html_url` carries an `id:` marker for the detail
+/// fallback. `pr_comment` items are ordinary PR discussion notes, kept as
+/// general comments.
 pub fn parse_gitcode_comments(json: &str) -> Vec<Comment> {
     let items: Vec<GcComment> = match serde_json::from_str(json) {
         Ok(v) => v,
@@ -478,18 +508,25 @@ pub fn parse_gitcode_comments(json: &str) -> Vec<Comment> {
         .into_iter()
         .map(|c| {
             let is_line = c.comment_type == "diff_comment";
+            // Some deployments include diff_file/diff_position in the list;
+            // prefer them over an N+1 detail lookup when available.
+            let mut needs_detail = is_line;
+            let mut path = String::new();
+            let mut line = 0u32;
+            if is_line
+                && let (Some(p), Some(l)) =
+                    (c.diff_file.as_ref(), c.diff_position.as_ref().and_then(|p| p.start_new_line))
+            {
+                path = p.clone();
+                line = l;
+                needs_detail = false;
+            }
             Comment {
-                // `id` is stored in html_url as a marker so `load` can fetch
-                // detail for line comments.
-                path: String::new(),
-                line: 0,
+                path,
+                line,
                 author: if c.user.login.is_empty() { "unknown".into() } else { c.user.login },
                 body: c.body,
-                html_url: if is_line { format!("id:{}", c.id) } else { String::new() },
-                // `outdated` carries the thread's resolved state (what the
-                // UI shows as open/outdated). Do NOT OR in `is_outdated`: a
-                // comment whose line moved by a later commit is still an
-                // unresolved thread and must stay in the unresolved filter.
+                html_url: if needs_detail { format!("id:{}", c.id) } else { String::new() },
                 outdated: c.is_outdated,
                 resolved: c.resolved,
                 discussion_id: c.discussion_id,

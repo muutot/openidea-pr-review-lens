@@ -383,6 +383,25 @@ fn parses_source_urls() {
 }
 
 #[test]
+fn gitcode_list_hint_avoids_detail_lookup() {
+    // Some GitCode deployments include diff_file/diff_position directly in
+    // the list. In that case path/line are resolved without an N+1 request.
+    let json = r#"[
+      {"id":1,"body":"fix","user":{"login":"alice"},"comment_type":"diff_comment",
+       "diff_file":"src/a.rs","diff_position":{"start_new_line":12},
+       "discussion_id":"d1"},
+      {"id":2,"body":"other","user":{"login":"bob"},"comment_type":"diff_comment",
+       "discussion_id":"d2"}
+    ]"#;
+    let cs = parse_gitcode_comments(json);
+    assert_eq!(cs[0].path, "src/a.rs");
+    assert_eq!(cs[0].line, 12);
+    assert!(gitcode_comment_id(&cs[0]).is_none());
+    assert!(cs[1].path.is_empty());
+    assert_eq!(gitcode_comment_id(&cs[1]), Some(2));
+}
+
+#[test]
 fn parses_gitcode_comments_and_detail() {
     // Real GitCode list: no diff_file, only id/body/user/position.
     let json = r#"[

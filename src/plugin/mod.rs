@@ -391,6 +391,15 @@ impl PrReviewLens {
                         }
                     }
                 } else {
+                    // Path/line came from the list hint; no detail request was
+                    // needed. Still give the user a discussion permalink.
+                    let mut c = c;
+                    if !c.is_general && c.html_url.is_empty() {
+                        c.html_url = format!(
+                            "https://gitcode.com/{}/{}/pull/{}/diffs#discussion_{}",
+                            info.owner, info.repo, pr, c.discussion_id
+                        );
+                    }
                     resolved.push(c);
                 }
             }
@@ -495,12 +504,13 @@ impl PrReviewLens {
                 }
             }
         }
-        // Auto-refresh thread replies on every reload so the Replies column
-        // and detail view stay in sync with the server. Use the same paginated
-        // fetch as the load-replies command (verified against GitCode), not a
-        // single-page inline copy that silently drops replies on later pages.
+        // Auto-refresh thread replies on reload is opt-in: the v4 discussions
+        // endpoint paginates serially (up to 10 requests) and competes with the
+        // detail lookups for the 60s task budget. By default we keep the
+        // replies carried over from the previous state; the explicit
+        // `load-replies` command refreshes them on demand.
         let mut reloaded_replies = 0usize;
-        if info.host == Host::GitCode {
+        if info.host == Host::GitCode && bool_setting("refreshRepliesOnReload", false) {
             let (fresh, rerr) = self.gitcode_replies(&info, pr, &comments, false);
             for c in &mut comments {
                 if let Some(rs) = fresh.get(&c.comment_id) {

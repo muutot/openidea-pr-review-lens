@@ -30,6 +30,12 @@
       "description": "Comma-separated exact comment texts; a comment is hidden only when its whole body equals one of them, ignoring case and surrounding whitespace (e.g. /lgtm,/approve,compile). Empty = hide none. Nothing is built in.",
       "default": ""
     },
+    "refreshRepliesOnReload": {
+      "type": "boolean",
+      "title": "Refresh replies on reload",
+      "description": "Fetch GitCode v4 discussion replies on every Reload. Off by default because it can issue up to 10 serial requests; use the 'Load review replies' command to refresh on demand. Cached replies are preserved across reloads either way.",
+      "default": false
+    },
     "showVersion": {
       "type": "boolean",
       "title": "Show plugin version",
