@@ -24,8 +24,10 @@ fn esc(s: &str) -> String {
     out
 }
 
-/// Inline markdown on an already-escaped string: `code`, **bold**, [text](url).
-fn inline(e: &str) -> String {
+/// Inline markdown: `code`, **bold**, [text](url). Input is raw text; HTML is
+/// escaped at every interpolation site.
+fn inline(raw: &str) -> String {
+    let e = esc(raw);
     let c: Vec<char> = e.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -57,10 +59,13 @@ fn inline(e: &str) -> String {
                     if let Some(end) = (close + 2..c.len()).find(|&j| c[j] == ')') {
                         let text: String = c[i + 1..close].iter().collect();
                         let url: String = c[close + 2..end].iter().collect();
-                        let safe = url.starts_with("http://")
-                            || url.starts_with("https://")
-                            || url.starts_with('/')
-                            || url.starts_with('#');
+                        // URL is escaped input. Reject whitespace/control chars
+                        // and quotes so an entity-decoded quote cannot become
+                        // an attribute boundary in the browser.
+                        let url_clean = url.chars().all(|ch| !ch.is_whitespace()
+                            && !matches!(ch, '"' | '\'' | '&' | '<' | '>')
+                            && !ch.is_control());
+                        let safe = url_clean && (url.starts_with("http://") || url.starts_with("https://"));
                         if safe {
                             out.push_str(&format!("<a href=\"{}\">{}</a>", url, text));
                         } else {
@@ -113,17 +118,17 @@ fn md(s: &str) -> String {
             continue;
         }
         if let Some(rest) = t.strip_prefix("### ") {
-            out.push_str(&format!("<h4>{}</h4>", inline(&esc(rest))));
+            out.push_str(&format!("<h4>{}</h4>", inline(rest)));
         } else if let Some(rest) = t.strip_prefix("## ") {
-            out.push_str(&format!("<h3>{}</h3>", inline(&esc(rest))));
+            out.push_str(&format!("<h3>{}</h3>", inline(rest)));
         } else if let Some(rest) = t.strip_prefix("# ") {
-            out.push_str(&format!("<h2>{}</h2>", inline(&esc(rest))));
+            out.push_str(&format!("<h2>{}</h2>", inline(rest)));
         } else if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
-            out.push_str(&format!("<div class=\"li\">{}</div>", inline(&esc(rest))));
+            out.push_str(&format!("<div class=\"li\">{}</div>", inline(rest)));
         } else if t.starts_with('|') {
-            out.push_str(&format!("<div class=\"trow\">{}</div>", inline(&esc(t))));
+            out.push_str(&format!("<div class=\"trow\">{}</div>", inline(t)));
         } else {
-            out.push_str(&format!("<p>{}</p>", inline(&esc(line))));
+            out.push_str(&format!("<p>{}</p>", inline(line)));
         }
     }
     if in_code {

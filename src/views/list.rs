@@ -74,15 +74,18 @@ const SCRIPT: &str = r#"
   // Persisted column layout (order + widths) survives tab switches / reloads.
   function applyLayout() {
     var lay = window.__LAYOUT__;
-    if (!lay || !lay.order) return;
+    if (!lay || !Array.isArray(lay.order)) return;
+    var valid = {};
+    cols.forEach(function (c) { valid[c.key] = true; });
     var byKey = {};
     cols.forEach(function (c) { byKey[c.key] = c; });
     var ordered = [];
-    lay.order.forEach(function (k) { if (byKey[k]) { ordered.push(byKey[k]); delete byKey[k]; } });
+    lay.order.forEach(function (k) { if (typeof k === "string" && valid[k] && byKey[k]) { ordered.push(byKey[k]); delete byKey[k]; } });
     Object.keys(byKey).forEach(function (k) { ordered.push(byKey[k]); });
     cols = ordered;
-    if (lay.widths) cols.forEach(function (c) {
-      if (typeof lay.widths[c.key] === "number" && lay.widths[c.key] >= 40) c.w = lay.widths[c.key];
+    if (lay.widths && typeof lay.widths === "object") cols.forEach(function (c) {
+      var w = lay.widths[c.key];
+      if (typeof w === "number" && isFinite(w) && w >= 40 && w <= 2000) c.w = w;
     });
   }
   function saveLayout() {
@@ -386,13 +389,15 @@ mod tests {
     fn json_for_script_escapes_script_breakout() {
         // A review body containing `</script>` must not close the inline script
         // block, and `<`/`&` must not survive as elements or entities.
-        let body = r#"{"body":"x</script><img src=x onerror=alert(1)> & co"}"#;
+        let body = r#"{"body":"x</script><img src=x onerror=alert(1)> & co \u2028 \u2029"}"#;
         let out = json_for_script(body);
         assert!(!out.contains("</script>"), "literal close tag leaked: {out}");
         assert!(!out.contains('<'), "raw '<' leaked: {out}");
         assert!(!out.contains('>'), "raw '>' leaked: {out}");
         assert!(!out.contains('&'), "raw '&' leaked: {out}");
         assert!(out.contains("\\u003c/script\\u003e"), "expected \\u003c escaping: {out}");
+        assert!(out.contains("\\u2028"), "U+2028 must be escaped: {out}");
+        assert!(out.contains("\\u2029"), "U+2029 must be escaped: {out}");
     }
 
     #[test]
