@@ -73,10 +73,31 @@ fn layout_key() -> String {
     "columns.layout".to_owned()
 }
 pub fn load_layout() -> String {
-    host::storage::get(&layout_key()).ok().flatten().unwrap_or_default()
+    let raw = host::storage::get(&layout_key()).ok().flatten().unwrap_or_default();
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) else { return String::new() };
+    sanitize_layout(&mut value);
+    serde_json::to_string(&value).unwrap_or_default()
 }
 pub fn save_layout(json: &str) {
-    let _ = host::storage::set(&layout_key(), json);
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(json) else { return };
+    sanitize_layout(&mut value);
+    if let Ok(sanitized) = serde_json::to_string(&value) {
+        let _ = host::storage::set(&layout_key(), &sanitized);
+    }
+}
+fn sanitize_layout(value: &mut serde_json::Value) {
+    const KEYS: [&str; 7] = ["body", "author", "path", "line", "created_at", "resolved", "replies"];
+    let Some(obj) = value.as_object_mut() else { *value = serde_json::json!({}); return };
+    if let Some(order) = obj.get_mut("order").and_then(|v| v.as_array_mut()) {
+        order.retain(|k| k.as_str().is_some_and(|k| KEYS.contains(&k)));
+    } else {
+        obj.insert("order".into(), serde_json::json!([]));
+    }
+    if let Some(widths) = obj.get_mut("widths").and_then(|v| v.as_object_mut()) {
+        widths.retain(|k, w| KEYS.contains(&k.as_str()) && w.as_f64().is_some_and(|w| w >= 40.0 && w <= 2000.0));
+    } else {
+        obj.insert("widths".into(), serde_json::json!({}));
+    }
 }
 
 /// True when the checked-out branch differs from the branch the cached
@@ -88,7 +109,7 @@ pub fn branch_changed_since_cache() -> bool {
         .and_then(|p| p.vcs_repository_at(".").ok().flatten())
         .and_then(|r| r.branch)
         .unwrap_or_default();
-    !current.is_empty() && cached != &current
+    cached != &current
 }
 
 pub fn bool_setting(key: &str, default: bool) -> bool {

@@ -576,8 +576,11 @@ pub fn same_file(comment_path: &str, doc_path: &str) -> bool {
         s.replace('\\', "/").trim_start_matches('/').to_lowercase()
     }
     let a = norm(comment_path);
+    if a.is_empty() {
+        return false;
+    }
     let b = norm(doc_path);
-    !a.is_empty() && (b == a || b.ends_with(&format!("/{a}")))
+    b == a || b.strip_suffix(&a).is_some_and(|prefix| prefix.ends_with('/'))
 }
 
 /// Parse comments for a given host.
