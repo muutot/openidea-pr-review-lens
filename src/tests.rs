@@ -295,10 +295,85 @@ fn set_source_migrated_url_token_is_sent_with_bearer_scheme() {
     assert!(result.contains("Source set to"), "{result}");
     assert!(result.contains("Loaded 0 review comments"), "{result}");
     assert!(!result.contains("returned 401"), "{result}");
-    let saved: SavedState =
-        serde_json::from_str(mock.storage().get(&state_key()).unwrap().as_str()).unwrap();
-    assert_eq!(saved.source.as_ref().unwrap().url_token, None);
+    let storage = mock.storage();
+    let persisted = storage.get(&state_key()).unwrap();
+    assert!(!persisted.contains("SYNTHETIC_TOKEN"), "token leaked into persisted state: {persisted}");
     assert!(mock.requests().iter().all(|req| bearer_of(req) == Some("SYNTHETIC_TOKEN")));
+}
+
+#[test]
+fn non_json_comment_endpoint_is_reported() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.github.com", "project.read", "vcs.read",
+    ]);
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("pr-7".into()),
+        remotes: vec![("origin".into(), "https://github.com/o/r.git".into())],
+        ..Default::default()
+    }]);
+    mock.on_fetch(|req| {
+        if req.url.contains("/repos/o/r/pulls/7") && !req.url.contains("/comments") {
+            return Ok(openidea_plugin::HttpResponse {
+                status: 200, headers: Vec::new(), body: br#"{"head":{"sha":"abc"}}"#.to_vec(),
+            });
+        }
+        if req.url.contains("/pulls/7/comments") {
+            return Ok(openidea_plugin::HttpResponse {
+                status: 200, headers: Vec::new(), body: b"<html>not json</html>".to_vec(),
+            });
+        }
+        Ok(openidea_plugin::HttpResponse { status: 200, headers: Vec::new(), body: b"[]".to_vec() })
+    });
+    let mut plugin = PrReviewLens::default();
+    let result = plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
+    assert!(result.contains("endpoint(s) failed") && result.contains("review comments"), "{result}");
+    assert!(mock.notifications().iter().any(|n| n.body.contains("review comments")));
+}
+
+#[test]
+fn detached_head_is_treated_as_branch_changed() {
+    let mock = MockHost::install().with_capabilities(&["storage", "project.read", "vcs.read"]);
+    let saved = SavedState {
+        branch: Some("feature/x".into()),
+        ..SavedState::default()
+    };
+    openidea_plugin::host::storage::set(&state_key(), &serde_json::to_string(&saved).unwrap()).unwrap();
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: None,
+        ..Default::default()
+    }]);
+    assert!(branch_changed_since_cache());
+    let _ = mock;
+}
+
+#[test]
+fn list_layout_ignores_unknown_and_out_of_range_widths() {
+    let mock = MockHost::install().with_capabilities(&["storage"]);
+    save_layout(r#"{"order":["path","bogus","line"],"widths":{"path":5000,"line":80,"bogus":100}}"#);
+    let storage = mock.storage();
+    let stored = storage.get("columns.layout").unwrap();
+    let value: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(value["order"], serde_json::json!(["path", "line"]));
+    assert_eq!(value["widths"]["line"].as_f64(), Some(80.0));
+    let loaded: serde_json::Value = serde_json::from_str(&load_layout()).unwrap();
+    assert_eq!(loaded["order"], serde_json::json!(["path", "line"]));
+    assert_eq!(loaded["widths"]["line"].as_f64(), Some(80.0));
+}
+
+#[test]
+fn markdown_links_reject_attribute_breaking_urls() {
+    let c = Comment {
+        body: "[x](https://x/&quot; onmouseover=&quot;send(1))".into(),
+        ..Comment::default()
+    };
+    let html = detail_html::detail_html(&c, false, false, false, false, false, "", None);
+    let body_end = html.find("window.__DETAIL__").unwrap_or(html.len());
+    let visible = &html[..body_end];
+    let body_start = visible.find("<p>").unwrap_or(visible.len());
+    let body_slice = &visible[body_start..];
+    assert!(!body_slice.contains("<a "), "unsafe link must not render as a link: {body_slice}");
 }
 
 #[test]
@@ -347,19 +422,6 @@ fn cached_decorations_match_absolute_event_paths() {
     assert_eq!(decorations(&comments, "/project/src/a.rs", 200).len(), 1);
     assert_eq!(decorations(&comments, "src/a.rs", 200).len(), 1);
     assert_eq!(decorations(&comments, "/project/src/b.rs", 200).len(), 0);
-}
-
-#[test]
-fn saved_source_never_contains_url_token() {
-    // P2 regression: token from a source URL must be stripped (moved to the
-    // keychain secret) before the source metadata is persisted to storage.
-    let (mut info, _pr) = parse_source_url("https://oauth2:SYNTHETIC_TOKEN@gitcode.com/o/r/pulls/42").unwrap();
-    assert_eq!(info.url_token.as_deref(), Some("SYNTHETIC_TOKEN"));
-    let _ = info.url_token.take(); // what set-source/load do before save_state
-    let saved = SavedState { source: Some(info), ..SavedState::default() };
-    let json = serde_json::to_string(&saved).unwrap();
-    assert!(!json.contains("SYNTHETIC_TOKEN"), "token leaked into persisted state: {json}");
-    assert!(!json.contains("url_token\":\""), "empty token field should be omitted or null: {json}");
 }
 
 #[test]
