@@ -1,0 +1,29 @@
+{
+  "timestamp": "2026-12-13T00:00:00+08:00",
+  "project": "pr-review-lens",
+  "commit": "b23bf2a94d440d711addade7a032015632e68ed3",
+  "modes": [
+    "full"
+  ],
+  "scope": "Entire first-party repository; stdout report; Chinese",
+  "overall_score": 7.1,
+  "dimension_scores": {
+    "security": 8.2,
+    "stability": 6.7,
+    "performance": 7.0,
+    "testing": 5.9,
+    "maintainability": 7.0,
+    "design": 6.8,
+    "release": 7.0
+  },
+  "finding_counts": {
+    "critical": 0,
+    "high": 0,
+    "medium": 4,
+    "low": 3,
+    "info": 1,
+    "total": 8
+  },
+  "report_path": "stdout (no report file requested)",
+  "remediation": "fixed high/medium correctness, state, view, docs and rebuilt wasm on 2026-12-13; deferred typed state repository and GitCode detail hydration"
+}

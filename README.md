@@ -64,7 +64,7 @@ clone / checkout PR 分支 → `vcs-changed` 事件触发自动加载；或运�
 - 发布用与读取评论相同的 token 策略；GitHub PAT 需要该仓库的写权限（公开仓库也要 `public_repo` 及以上），匿名/只读 token 会被平台拒绝。
 - GitCode 的创建接口把 `position` 作为代码行号；目前按 PR head 的绝对新侧行号提交。
 
-命令：Reload / Clear / Set token / Set source repo / PR URL…、Load review replies (GitCode)、Show comments on this line、Add review comment on this line。设置：Show resolved comments、Max comments per file、Refresh replies on reload（GitCode，默认关；用 Load review replies 命令按需刷新）。
+命令：Reload / Clear / Set token / Set source repo / PR URL…、Load review replies (GitCode)、Show comments on this line、Add review comment on this line。设置：Show resolved comments（仅控制行尾标记；列表用面板自己的 Filter）、Max comments per file、Refresh replies on reload（GitCode，默认关；Reload 消息会提示 replies 是缓存，按需用 Load review replies 命令刷新）。
 
 ## 限制（说实话）
 
@@ -89,7 +89,7 @@ clone / checkout PR 分支 → `vcs-changed` 事件触发自动加载；或运�
 ## 验证
 
 ```sh
-cargo test --manifest-path Cargo.toml    # 26 passed
+cargo test --manifest-path Cargo.toml    # 29 passed
 cargo build --target wasm32-wasip2 --release
 ```
 
