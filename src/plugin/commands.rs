@@ -5,12 +5,16 @@ impl Plugin for PrReviewLens {
     fn run_command(&mut self, id: &str, _ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
             "reload" => {
+                self.reset_view_context();
                 let result = self.load();
                 self.invalidate_gutter_cache();
+                host::refresh_view("comments");
                 result.map(Some)
             }
             "clear" => {
+                self.reset_view_context();
                 self.clear();
+                host::refresh_view("comments");
                 Ok(Some("Cleared PR review comments.".into()))
             }
             "set-token" => Ok(Some(
@@ -21,10 +25,13 @@ impl Plugin for PrReviewLens {
                 // must never run on the event/startup path (5s deadline).
                 let state = load_state();
                 let source = state.source.clone().ok_or_else(|| Error::Invalid("no source repository".into()))?;
+                if source.host != Host::GitCode {
+                    return Err(Error::Invalid("load-replies is only supported for GitCode".into()));
+                }
                 let pr = state.pr.ok_or_else(|| Error::Invalid("no PR".into()))?;
                 let mut comments: Vec<Comment> =
                     state.comments.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
-                let (replies, error) = self.gitcode_replies(&source, pr, &comments, true);
+                let (replies, visited, error) = self.gitcode_replies(&source, pr, &comments, true);
                 // Fetch the current user's login so locally-appended replies
                 // show the real GitCode name instead of "you". Best-effort.
                 let me = if source.host == Host::GitCode {
@@ -38,8 +45,8 @@ impl Plugin for PrReviewLens {
                 };
                 let mut n = 0;
                 for c in &mut comments {
-                    if let Some(rs) = replies.get(&c.comment_id) {
-                        c.replies = rs.clone();
+                    if visited.contains(&c.comment_id) {
+                        c.replies = replies.get(&c.comment_id).cloned().unwrap_or_default();
                         n += 1;
                     }
                 }
@@ -82,9 +89,11 @@ impl Plugin for PrReviewLens {
                         .and_then(|r| r.branch),
                     ..SavedState::default()
                 });
+                self.reset_view_context();
                 // Load with the newly pinned source.
                 let result = self.load()?;
                 self.invalidate_gutter_cache();
+                host::refresh_view("comments");
                 Ok(Some(format!("Source set to {label}. {result}")))
             }
             "add-comment" => {
@@ -112,24 +121,23 @@ impl Plugin for PrReviewLens {
                 };
                 // Leaving detail mode: a gutter click must always show the
                 // comments for that line, not stay stuck on the old detail.
-                self.showing_comment = None;
+                self.select_comment(None);
                 self.showing_path = path;
                 self.showing_line = line;
                 // A gutter click with exactly one comment on the line: go
                 // straight into its detail view instead of a one-row list.
                 if _arg.is_some() {
-                    if let (Some(p), Some(l)) = (&self.showing_path, self.showing_line) {
+                    if let (Some(p), Some(l)) = (self.showing_path.clone(), self.showing_line) {
                         let state = load_state();
                         let all: Vec<Comment> = state.comments.as_deref()
                             .and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
                         let on_line: Vec<&Comment> = all.iter()
-                            .filter(|c| same_file(&c.path, p) && c.line == l)
+                            .filter(|c| same_file(&c.path, &p) && c.line == l)
                             .collect();
                         if on_line.len() == 1 {
-                            self.showing_comment = Some(on_line[0].comment_id);
+                            self.select_comment(Some(on_line[0].comment_id));
                         }
-                        // Move the editor caret to the annotated line.
-                        let _ = host::open_location(p, l.saturating_sub(1), 0);
+                        let _ = host::open_location(&p, l.saturating_sub(1), 0);
                     }
                 }
                 host::refresh_view("comments");
@@ -160,8 +168,16 @@ impl Plugin for PrReviewLens {
             _ => false,
         });
         if vcs_event && branch_changed_since_cache() {
-            let _ = self.load();
+            match self.load() {
+                Ok(_) => {}
+                Err(e) => host::notify(
+                    openidea_plugin::NotificationLevel::Error,
+                    "PR Review Lens",
+                    &format!("Could not reload comments for this branch: {e}"),
+                ),
+            }
             self.invalidate_gutter_cache();
+            self.reset_view_context();
             host::refresh_view("comments");
         }
         let last = events.iter().rev().find_map(|e| match e {

@@ -41,6 +41,26 @@ impl PrReviewLens {
         self.gutter_actions.clear();
     }
 
+    /// Change the selected comment atomically. Detail-scoped state must never
+    /// leak from one thread to another.
+    fn select_comment(&mut self, id: Option<u64>) {
+        if self.showing_comment != id {
+            self.reply_draft.clear();
+            self.reply_error = None;
+        }
+        self.showing_comment = id;
+    }
+
+    /// Drop all view-scoped context. Structural data changes (clear, source
+    /// switch, project switch) must not leave a stale thread/list on screen.
+    fn reset_view_context(&mut self) {
+        self.select_comment(None);
+        self.showing_path = None;
+        self.showing_line = None;
+        self.open_only = false;
+        self.sort = None;
+    }
+
     /// All comments for the HTML list (path/line context + ignored filters),
     /// without the open_only filter — the HTML panel applies its own dropdown.
     fn listed_comments_for_html(&self) -> Vec<Comment> {
@@ -90,13 +110,14 @@ impl PrReviewLens {
         match self.load() {
             Ok(msg) => {
                 self.invalidate_gutter_cache();
+                self.reply_error = None;
                 host::set_status_item(
                     "pr-review-lens",
                     &openidea_plugin::StatusItem { text: msg.clone(), tooltip: Some(msg), command: None },
                 );
                 self.push_list_comments();
                 if self.showing_comment.is_some() && !self.push_detail(None) {
-                    self.showing_comment = None;
+                    self.select_comment(None);
                     host::refresh_view("comments");
                 }
             }
@@ -185,11 +206,11 @@ impl PrReviewLens {
         pr: u32,
         comments: &[Comment],
         own_task: bool,
-    ) -> (std::collections::HashMap<u64, Vec<Reply>>, Option<String>) {
+    ) -> (std::collections::HashMap<u64, Vec<Reply>>, std::collections::HashSet<u64>, Option<String>) {
         // Paging serially over v4 discussions also shares the 5s call budget.
         // Callers inside load() already hold a task — don't nest a second one.
         let task = if own_task { Some(host::begin_task("Loading review replies", true)) } else { None };
-        // v4 discussion.id == v5 comment.discussion_id (40-char hash). Match by
+        // v4 discussion.id == v5 comment.discussion_id (40-char string). Match by
         // that, NOT by notes[0].id — the latter only hits some comments and
         // silently drops replies on the rest.
         let did_to_id: std::collections::HashMap<&str, u64> = comments
@@ -198,7 +219,11 @@ impl PrReviewLens {
             .map(|c| (c.discussion_id.as_str(), c.comment_id))
             .collect();
         let mut out = std::collections::HashMap::new();
-        let mut last_error: Option<String> = None;
+        let mut visited = std::collections::HashSet::new();
+        let mut last_error = None;
+        if did_to_id.is_empty() {
+            return (out, visited, None);
+        }
         for page in 1..=10 {
             if task.as_ref().is_some_and(|t| t.is_cancelled()) {
                 last_error = Some("cancelled".into());
@@ -233,15 +258,9 @@ impl PrReviewLens {
                     Some(n) => n,
                     None => continue,
                 };
-                if notes.len() < 2 {
-                    continue;
-                }
                 let entries: Vec<(u64, Reply)> = notes
                     .iter()
                     .filter_map(|n| {
-                        // GitCode auto-generates "changed this line on [commit]"
-                        // system notes when code changes; they are not human
-                        // replies — hide them (author field is misleading).
                         if n.get("system").and_then(|s| s.as_bool()).unwrap_or(false) {
                             return None;
                         }
@@ -259,17 +278,22 @@ impl PrReviewLens {
                 if let Some(parent) =
                     disc.get("id").and_then(|v| v.as_str()).and_then(|did| did_to_id.get(did)).copied()
                 {
-                    let replies: Vec<Reply> = entries.iter().skip(1).map(|(_, r)| r.clone()).collect();
-                    if !replies.is_empty() {
-                        out.insert(parent, replies);
-                    }
+                    visited.insert(parent);
+                    // Exclude the main note by id; system notes were already
+                    // filtered and the parent need not be the first entry.
+                    let replies: Vec<Reply> = entries
+                        .into_iter()
+                        .filter(|(id, _)| *id != parent)
+                        .map(|(_, r)| r)
+                        .collect();
+                    out.insert(parent, replies);
                 }
             }
-            if count < 100 {
+            if visited.len() == did_to_id.len() || count < 100 {
                 break;
             }
         }
-        (out, last_error)
+        (out, visited, last_error)
     }
 
     /// Load comments for the current branch/repo and draw them on all open editors.
@@ -284,12 +308,10 @@ impl PrReviewLens {
         // we never read. vcs_repository_at gives branch + remotes in one call.
         let repo = project.vcs_repository_at(".")?.ok_or_else(|| Error::Invalid("no git repository".into()))?;
         let branch = repo.branch.unwrap_or_default();
-        // Branch switch: drop the stale PR/comments and re-resolve from the
-        // new branch. Keep the `source` (host/repo) only if the repo did not
-        // change; a different remote is handled by set-source explicitly.
+        // Branch switch: drop stale PR/comments and re-resolve from the current branch.
         let mut state = state;
         if let Some(cached) = state.branch.as_ref() {
-            if !branch.is_empty() && cached != &branch {
+            if cached != &branch {
                 state.comments = None;
                 state.pr = None;
                 state.forced_pr = None;
@@ -338,6 +360,16 @@ impl PrReviewLens {
         // would silently drop those cross-page replies.
         let mut comments: Vec<Comment> = Vec::new();
         let mut raw_pages: Vec<String> = Vec::new();
+        let mut endpoint_failures = 0usize;
+        let mut first_failure: Option<String> = None;
+        let mut note_failure = |label: &str, e: &Error| {
+            endpoint_failures += 1;
+            let msg = format!("{label}: {e}");
+            if first_failure.is_none() {
+                first_failure = Some(msg.clone());
+            }
+            host::notify(openidea_plugin::NotificationLevel::Warning, "PR Review Lens", &msg);
+        };
         for page in 1..=20 {
             let url = format!(
                 "{}/repos/{}/{}/pulls/{}/comments?per_page=100&page={page}",
@@ -346,11 +378,24 @@ impl PrReviewLens {
                 info.repo,
                 pr
             );
-            let body = api_get(&url, info.url_token.as_deref(), &info)?;
-            let page_count = serde_json::from_str::<serde_json::Value>(&body)
+            let body = match api_get(&url, info.url_token.as_deref(), &info) {
+                Ok(b) => b,
+                Err(e) => {
+                    note_failure("review comments", &e);
+                    break;
+                }
+            };
+            let Some(items) = serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
-                .and_then(|v| v.as_array().map(|a| a.len()))
-                .unwrap_or(0);
+                .and_then(|v| v.as_array().cloned())
+            else {
+                note_failure(
+                    "review comments",
+                    &Error::Invalid(format!("unexpected response: {}", body.chars().take(120).collect::<String>())),
+                );
+                break;
+            };
+            let page_count = items.len();
             if info.host == Host::GitHub {
                 raw_pages.push(body);
             } else {
@@ -410,16 +455,6 @@ impl PrReviewLens {
         //   GitHub: GET /repos/{o}/{r}/issues/{n}/comments
         //   GitCode: /issues/{n}/comments returns 404 — use v4 discussions and
         //            take only non-system notes without a diff `position`.
-        let mut endpoint_failures = 0usize;
-        let mut first_failure: Option<String> = None;
-        let mut note_failure = |label: &str, e: &Error| {
-            endpoint_failures += 1;
-            let msg = format!("{label}: {e}");
-            if first_failure.is_none() {
-                first_failure = Some(msg.clone());
-            }
-            host::notify(openidea_plugin::NotificationLevel::Warning, "PR Review Lens", &msg);
-        };
         match info.host {
             Host::GitHub => {
                 for page in 1..=20 {
@@ -437,10 +472,16 @@ impl PrReviewLens {
                             break;
                         }
                     };
-                    let page_count = serde_json::from_str::<serde_json::Value>(&body)
-                        .ok()
-                        .and_then(|v| v.as_array().map(|a| a.len()))
-                        .unwrap_or(0);
+                    let page_count = match serde_json::from_str::<serde_json::Value>(&body) {
+                        Ok(value) => value.as_array().map(|a| a.len()).unwrap_or(0),
+                        Err(_) => {
+                            note_failure(
+                                "PR conversation comments",
+                                &Error::Invalid(format!("unexpected response: {}", body.chars().take(120).collect::<String>())),
+                            );
+                            break;
+                        }
+                    };
                     comments.extend(parse_general_comments(&body));
                     task.report(page, None, None);
                     if page_count < 100 {
@@ -510,14 +551,15 @@ impl PrReviewLens {
         // replies carried over from the previous state; the explicit
         // `load-replies` command refreshes them on demand.
         let mut reloaded_replies = 0usize;
+        let mut stale_reply_notice = false;
         if info.host == Host::GitCode && bool_setting("refreshRepliesOnReload", false) {
-            let (fresh, rerr) = self.gitcode_replies(&info, pr, &comments, false);
+            let (fresh, visited, rerr) = self.gitcode_replies(&info, pr, &comments, false);
             for c in &mut comments {
-                if let Some(rs) = fresh.get(&c.comment_id) {
-                    if !rs.is_empty() {
+                if visited.contains(&c.comment_id) {
+                    c.replies = fresh.get(&c.comment_id).cloned().unwrap_or_default();
+                    if !c.replies.is_empty() {
                         reloaded_replies += 1;
                     }
-                    c.replies = rs.clone();
                 }
             }
             if let Some(e) = rerr {
@@ -582,6 +624,9 @@ impl PrReviewLens {
         let count = per_file.values().map(Vec::len).sum::<usize>();
         let reply_note =
             if reloaded_replies > 0 { format!(" + {reloaded_replies} reply threads") } else { String::new() };
+        if info.host == Host::GitCode && !bool_setting("refreshRepliesOnReload", false) {
+            stale_reply_notice = true;
+        }
         let mut warnings = Vec::new();
         if detail_failures > 0 {
             warnings.push(format!("{detail_failures} detail lookups failed; paths may be missing"));
@@ -591,6 +636,9 @@ impl PrReviewLens {
                 "{endpoint_failures} endpoint(s) failed; some comments may be missing{}",
                 first_failure.as_ref().map(|e| format!(" ({e})")).unwrap_or_default()
             ));
+        }
+        if stale_reply_notice {
+            warnings.push("replies cached — run Load review replies to refresh".into());
         }
         if warnings.is_empty() {
             Ok(format!("Loaded {count} review comments{reply_note} from PR #{pr}"))
@@ -972,6 +1020,13 @@ impl PrReviewLens {
         let detail_url = format!("{}/repos/{}/{}/pulls/comments/{comment_id}", source.host.api_base(), source.owner, source.repo);
         let detail = api_get(&detail_url, source.url_token.as_deref(), &source).ok();
         let detail_json = detail.as_deref().and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok());
+        let discussion_id = detail_json
+            .as_ref()
+            .or(Some(&posted))
+            .and_then(|v| v.get("discussion_id").or_else(|| v.get("discussionId")))
+            .and_then(|s| s.as_str())
+            .unwrap_or_default()
+            .to_owned();
         let author = detail_json
             .as_ref()
             .and_then(|v| v.get("user"))
@@ -1002,6 +1057,7 @@ impl PrReviewLens {
             ..Comment::default()
         };
         comment.comment_id = comment_id;
+        comment.discussion_id = discussion_id;
         let mut comments: Vec<Comment> =
             state.comments.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
         comments.push(comment);

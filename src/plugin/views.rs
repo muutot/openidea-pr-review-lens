@@ -19,7 +19,8 @@ impl Views for PrReviewLens {
             .and_then(|p| p.vcs_repository_at(".").ok().flatten())
             .and_then(|r| r.branch)
             .unwrap_or_default();
-        let branch_changed = state.branch.as_ref().is_some_and(|b| !current_branch.is_empty() && b != &current_branch);
+        let branch_changed =
+            state.branch.as_ref().is_some_and(|b| b != &current_branch);
         if branch_changed {
             let html = format!(
                 "<style>body{{font-family:var(--openidea-font-ui,system-ui);color:var(--openidea-fg);padding:16px}}</style>\
@@ -113,9 +114,7 @@ impl Views for PrReviewLens {
                 // Double-click a table row → detail for that comment.
                 let row = ev.table_activate().unwrap() as usize;
                 if let Some(c) = self.listed_comments().get(row) {
-                    self.showing_comment = Some(c.comment_id);
-                    self.reply_draft.clear();
-                    self.reply_error = None;
+                    self.select_comment(Some(c.comment_id));
                     host::refresh_view("comments");
                 }
             }
@@ -127,7 +126,7 @@ impl Views for PrReviewLens {
                 }));
             }
             ViewEvent::Button(id) if id == "back" => {
-                self.showing_comment = None;
+                self.select_comment(None);
                 host::refresh_view("comments");
             }
             ViewEvent::Button(id) if id == "goto-line" => {
@@ -195,9 +194,7 @@ impl Views for PrReviewLens {
                     "edit" => self.edit_comment(&msg.text),
                     "back" => {
                         // Detail → all comments (not just this line).
-                        self.showing_comment = None;
-                        self.showing_path = None;
-                        self.showing_line = None;
+                        self.reset_view_context();
                         host::refresh_view("comments");
                     }
                     "goto" => {
@@ -249,7 +246,7 @@ impl Views for PrReviewLens {
                     "open" => {
                         // Row clicked in the HTML list → open that comment's detail.
                         if let Ok(id) = msg.text.parse::<u64>() {
-                            self.showing_comment = Some(id);
+                            self.select_comment(Some(id));
                             host::refresh_view("comments");
                         }
                     }
