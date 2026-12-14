@@ -326,9 +326,20 @@ fn non_json_comment_endpoint_is_reported() {
         Ok(openidea_plugin::HttpResponse { status: 200, headers: Vec::new(), body: b"[]".to_vec() })
     });
     let mut plugin = PrReviewLens::default();
+    let saved = SavedState {
+        branch: Some("pr-7".into()),
+        comments: Some(r#"[{"body":"SYNTHETIC_COMMENT"}]"#.into()),
+        ..SavedState::default()
+    };
+    openidea_plugin::host::storage::set(&state_key(), &serde_json::to_string(&saved).unwrap()).unwrap();
     let result = plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
     assert!(result.contains("endpoint(s) failed") && result.contains("review comments"), "{result}");
     assert!(mock.notifications().iter().any(|n| n.body.contains("review comments")));
+
+    // A failed authoritative fetch must not erase the previous cache.
+    let storage = mock.storage();
+    let persisted = storage.get(&state_key()).unwrap();
+    assert!(persisted.contains("SYNTHETIC_COMMENT"), "cache was overwritten by failed fetch: {persisted}");
 }
 
 #[test]
@@ -371,6 +382,27 @@ fn markdown_links_reject_attribute_breaking_urls() {
     let html = detail_html::detail_html(&c, false, false, false, false, false, "", None);
     let body_end = html.find("window.__DETAIL__").unwrap_or(html.len());
     let visible = &html[..body_end];
+    let body_start = visible.find("<p>").unwrap_or(visible.len());
+    let body_slice = &visible[body_start..];
+    assert!(!body_slice.contains("<a "), "unsafe link must not render as a link: {body_slice}");
+}
+
+#[test]
+fn markdown_links_keep_query_strings() {
+    let c = Comment {
+        body: "[docs](https://example.com/a?b=1&c=2)".into(),
+        ..Comment::default()
+    };
+    let html = detail_html::detail_html(&c, false, false, false, false, false, "", None);
+    assert!(html.contains("href=\"https://example.com/a?b=1&amp;amp;c=2\""), "query string lost: {html}");
+
+    let bad = Comment {
+        body: "[x](https://x/&quot; onmouseover=&quot;send(1))".into(),
+        ..Comment::default()
+    };
+    let bad_html = detail_html::detail_html(&bad, false, false, false, false, false, "", None);
+    let body_end = bad_html.find("window.__DETAIL__").unwrap_or(bad_html.len());
+    let visible = &bad_html[..body_end];
     let body_start = visible.find("<p>").unwrap_or(visible.len());
     let body_slice = &visible[body_start..];
     assert!(!body_slice.contains("<a "), "unsafe link must not render as a link: {body_slice}");
