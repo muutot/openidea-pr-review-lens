@@ -389,8 +389,8 @@ mod tests {
     fn json_for_script_escapes_script_breakout() {
         // A review body containing `</script>` must not close the inline script
         // block, and `<`/`&` must not survive as elements or entities.
-        let body = r#"{"body":"x</script><img src=x onerror=alert(1)> & co \u2028 \u2029"}"#;
-        let out = json_for_script(body);
+        let body = "{\"body\":\"x</script><img src=x onerror=alert(1)> & co \u{2028} \u{2029}\"}".to_string();
+        let out = json_for_script(&body);
         assert!(!out.contains("</script>"), "literal close tag leaked: {out}");
         assert!(!out.contains('<'), "raw '<' leaked: {out}");
         assert!(!out.contains('>'), "raw '>' leaked: {out}");
@@ -398,6 +398,8 @@ mod tests {
         assert!(out.contains("\\u003c/script\\u003e"), "expected \\u003c escaping: {out}");
         assert!(out.contains("\\u2028"), "U+2028 must be escaped: {out}");
         assert!(out.contains("\\u2029"), "U+2029 must be escaped: {out}");
+        assert!(!out.contains('\u{2028}'), "raw U+2028 leaked: {out}");
+        assert!(!out.contains('\u{2029}'), "raw U+2029 leaked: {out}");
     }
 
     #[test]
