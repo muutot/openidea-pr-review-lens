@@ -25,5 +25,5 @@
     "total": 8
   },
   "report_path": "stdout (no report file requested)",
-  "remediation": "fixed high/medium correctness, state, view, docs and rebuilt wasm on 2026-12-13; deferred typed state repository and GitCode detail hydration"
+  "remediation": "fixed high/medium correctness, state, view, docs and rebuilt wasm on 2026-12-13; followed by re-audit fixes for Markdown query strings, real U+2028/U+2029 coverage, cache preservation, view scope and branch gutter invalidation; deferred typed state repository and GitCode detail hydration"
 }

@@ -89,7 +89,7 @@ clone / checkout PR 分支 → `vcs-changed` 事件触发自动加载；或运�
 ## 验证
 
 ```sh
-cargo test --manifest-path Cargo.toml    # 29 passed
+cargo test --manifest-path Cargo.toml    # 30 passed
 cargo build --target wasm32-wasip2 --release
 ```
 
