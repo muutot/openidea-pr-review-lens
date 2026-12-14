@@ -10,6 +10,9 @@ use super::*;
 
 #[derive(Default)]
 pub struct PrReviewLens {
+    /// Storage key this view state belongs to. Prevents comment-id collisions
+    /// across projects from opening another project's thread.
+    view_state_key: Option<String>,
     /// File whose comments the native view currently shows.
     showing_path: Option<String>,
     /// 1-based line whose comments the view shows (None = all comments in the file).
@@ -54,11 +57,26 @@ impl PrReviewLens {
     /// Drop all view-scoped context. Structural data changes (clear, source
     /// switch, project switch) must not leave a stale thread/list on screen.
     fn reset_view_context(&mut self) {
+        self.view_state_key = Some(state_key());
         self.select_comment(None);
         self.showing_path = None;
         self.showing_line = None;
         self.open_only = false;
         self.sort = None;
+    }
+
+    /// Reset view-scoped context when the project/storage scope changed.
+    fn ensure_view_scope(&mut self) {
+        let key = state_key();
+        if self.view_state_key.as_deref() != Some(key.as_str()) {
+            self.view_state_key = Some(key);
+            self.select_comment(None);
+            self.showing_path = None;
+            self.showing_line = None;
+            self.open_only = false;
+            self.sort = None;
+            self.invalidate_gutter_cache();
+        }
     }
 
     /// All comments for the HTML list (path/line context + ignored filters),
@@ -594,7 +612,11 @@ impl PrReviewLens {
         save_state(&SavedState {
             pr: Some(pr),
             repo: Some(format!("{}/{}", info.owner, info.repo)),
-            comments: serde_json::to_string(&comments).ok(),
+            comments: if endpoint_failures == 0 {
+                serde_json::to_string(&comments).ok()
+            } else {
+                state.comments.clone()
+            },
             // Persist the resolved source even when it was inferred from the
             // git remote (not pinned by set-source) — post_reply needs it.
             source: Some(saved_info),

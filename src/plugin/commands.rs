@@ -3,6 +3,7 @@ use openidea_plugin::{Error, Event, Invocation, Plugin, host};
 
 impl Plugin for PrReviewLens {
     fn run_command(&mut self, id: &str, _ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+        self.ensure_view_scope();
         match id {
             "reload" => {
                 self.reset_view_context();
@@ -149,6 +150,7 @@ impl Plugin for PrReviewLens {
     }
 
     fn handle_events(&mut self, events: &[Event], _ctx: &Invocation) {
+        self.ensure_view_scope();
         // Every plugin entry point (events AND commands) shares the same 5s
         // wasm deadline — long loads use host::begin_task to extend it. Never
         // do network I/O here: events get no task renewal. IDE restores several

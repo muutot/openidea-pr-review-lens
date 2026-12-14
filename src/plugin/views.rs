@@ -12,6 +12,7 @@ impl Views for PrReviewLens {
         if view != "comments" {
             return Err(Error::NotFound(view.into()));
         }
+        self.ensure_view_scope();
         let state = load_state();
         // Detect a branch switch synchronously (no network): never show the
         // previous branch's comments as if they belonged to the current one.
@@ -22,6 +23,7 @@ impl Views for PrReviewLens {
         let branch_changed =
             state.branch.as_ref().is_some_and(|b| b != &current_branch);
         if branch_changed {
+            self.invalidate_gutter_cache();
             let html = format!(
                 "<style>body{{font-family:var(--openidea-font-ui,system-ui);color:var(--openidea-fg);padding:16px}}</style>\
                  <div>Branch changed to <b>{}</b>. Click <b>Reload</b> to load this branch's PR comments.</div>",
@@ -92,6 +94,7 @@ impl Views for PrReviewLens {
         if view != "comments" {
             return Ok(());
         }
+        self.ensure_view_scope();
         match event {
             ViewEvent::Button(id) if id == "all" => {
                 self.showing_path = None;
