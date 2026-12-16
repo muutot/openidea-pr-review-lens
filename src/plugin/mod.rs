@@ -334,6 +334,7 @@ impl PrReviewLens {
                 state.pr = None;
                 state.forced_pr = None;
                 state.branch = None;
+                state.failed_branch = None;
                 state.diff = None;
             }
         }
@@ -355,8 +356,36 @@ impl PrReviewLens {
         }
         let pr = match state.forced_pr {
             Some(n) => n,
-            None => resolve_pr(&branch, &info)?
-                .ok_or_else(|| Error::Invalid(format!("no PR found for branch {branch:?}")))?,
+            None => {
+                if branch.is_empty() {
+                    return Err(Error::Invalid(
+                        "no branch checked out; check out the PR branch or run \"PR Review Lens: Set source repo / PR URL…\""
+                            .into(),
+                    ));
+                }
+                let head_owners = head_owner_candidates(&info, repo.upstream.as_deref(), &repo.remotes);
+                let resolved = crate::api::resolve_pr_with_owners_cancellable(&branch, &info, &head_owners, || {
+                    task.is_cancelled()
+                });
+                match resolved {
+                    Ok(Some(n)) => n,
+                    Ok(None) => {
+                        crate::state::remember_failed_branch(&branch);
+                        return Err(Error::Invalid(format!(
+                            "no PR found for branch {branch:?} in {}/{} on {}. If the PR is in another repo or the branch name differs, run \"PR Review Lens: Set source repo / PR URL…\" with the PR URL (or check out a branch named pr-<number>).",
+                            info.owner,
+                            info.repo,
+                            info.host.label()
+                        )));
+                    }
+                    Err(e) => {
+                        if !e.to_string().contains("cancelled") {
+                            crate::state::remember_failed_branch(&branch);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
         };
         // Changed lines are needed for the "+" gutter action. A diff failure is
         // non-fatal: comments still load, just without new-comment buttons.
@@ -624,6 +653,7 @@ impl PrReviewLens {
             me,
             repo_root: state.repo_root.clone(),
             branch: Some(branch),
+            failed_branch: None,
             diff,
         });
 

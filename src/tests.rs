@@ -612,3 +612,578 @@ fn groups_multiple_comments_on_one_line() {
     assert_eq!(d.len(), 1);
     assert_eq!(d[0].after.as_deref().unwrap(), "  💬 @a, @b · 2 comments");
 }
+
+#[test]
+fn parses_ssh_and_scheme_remotes() {
+    // The host strips credentials from remotes, so ssh:// URLs arrive without
+    // the `git@` userinfo; both forms must parse, and SSH user names must
+    // never become API tokens.
+    for url in [
+        "ssh://git@ssh.github.com:443/muutot/openidea.git",
+        "ssh://ssh.github.com:443/muutot/openidea.git",
+        "git+ssh://git@github.com/muutot/openidea.git",
+        "ssh://git@github.com:22/muutot/openidea.git",
+        "git@ssh.github.com:muutot/openidea.git",
+    ] {
+        let info = remote_info(url).unwrap_or_else(|| panic!("remote not parsed: {url}"));
+        assert_eq!(
+            (info.host, info.owner.as_str(), info.repo.as_str()),
+            (Host::GitHub, "muutot", "openidea"),
+            "{url}"
+        );
+        assert!(info.url_token.is_none(), "SSH userinfo must not become a token: {url}");
+    }
+    let gc = remote_info("ssh://git@gitcode.com/cann/ops.git").unwrap();
+    assert_eq!(
+        (gc.host, gc.owner.as_str(), gc.repo.as_str(), gc.url_token.is_none()),
+        (Host::GitCode, "cann", "ops", true)
+    );
+    let gh = remote_info("https://github.com/l0ng-ai/openidea.git/").unwrap();
+    assert_eq!((gh.host, gh.owner.as_str(), gh.repo.as_str()), (Host::GitHub, "l0ng-ai", "openidea"));
+    let gh_query = remote_info("https://github.com/l0ng-ai/openidea?tab=readme").unwrap();
+    assert_eq!((gh_query.owner.as_str(), gh_query.repo.as_str()), ("l0ng-ai", "openidea"));
+    // Host and credential come from the same last-`@` boundary.
+    let multi_at = remote_info("https://oauth2:ab@cd@github.com/l0ng-ai/openidea.git").unwrap();
+    assert_eq!(
+        (multi_at.host, multi_at.owner.as_str(), multi_at.url_token.as_deref()),
+        (Host::GitHub, "l0ng-ai", Some("ab@cd"))
+    );
+    assert_eq!(owner_repo("https://github.com/o/r.git/"), Some(("o".into(), "r".into())));
+    assert_eq!(owner_repo("ssh://git@github.com/o/r.git"), Some(("o".into(), "r".into())));
+    assert!(remote_info("ssh://git@gitlab.com/a/b.git").is_none());
+    assert!(remote_info("https://github.com/only-owner").is_none());
+
+    let (gh, pr) = parse_source_url("ssh://git@github.com/l0ng-ai/openidea/pull/8153?w=1").unwrap();
+    assert_eq!(
+        (gh.host, gh.owner.as_str(), gh.repo.as_str(), gh.url_token.is_none(), pr),
+        (Host::GitHub, "l0ng-ai", "openidea", true, Some(8153))
+    );
+}
+
+#[test]
+fn head_owner_candidates_prioritizes_tracking_and_fork_remotes() {
+    let info = RemoteInfo {
+        host: Host::GitHub,
+        owner: "l0ng-ai".into(),
+        repo: "openidea".into(),
+        url_token: None,
+    };
+    let remotes = vec![
+        ("muutot".to_string(), "ssh://ssh.github.com:443/muutot/openidea.git".to_string()),
+        ("muutot-https".to_string(), "https://github.com/muutot/openidea.git".to_string()),
+        ("origin".to_string(), "https://github.com/l0ng-ai/openidea".to_string()),
+        ("upstream-ssh".to_string(), "ssh://ssh.github.com:443/l0ng-ai/openidea.git".to_string()),
+    ];
+    assert_eq!(
+        head_owner_candidates(&info, Some("muutot/feat/native-input-method-switching"), &remotes),
+        vec!["muutot", "l0ng-ai"]
+    );
+    // Without a tracking upstream: origin/base owner first, then fork remotes.
+    assert_eq!(head_owner_candidates(&info, None, &remotes), vec!["l0ng-ai", "muutot"]);
+    // A pinned base source on a fork checkout still tries origin's fork owner first.
+    let fork_origin = vec![("origin".to_string(), "https://github.com/muutot/openidea.git".to_string())];
+    assert_eq!(head_owner_candidates(&info, None, &fork_origin), vec!["muutot", "l0ng-ai"]);
+    // Remote names can contain '/': match the longest prefix; other hosts are skipped.
+    let slashed = vec![
+        ("my".to_string(), "https://github.com/wrong/openidea.git".to_string()),
+        ("my/fork".to_string(), "https://github.com/me/openidea.git".to_string()),
+        ("gc".to_string(), "https://gitcode.com/other/openidea.git".to_string()),
+    ];
+    assert_eq!(
+        head_owner_candidates(&info, Some("my/fork/feat/x"), &slashed),
+        vec!["me", "l0ng-ai", "wrong"]
+    );
+    // A longer wrong-host remote name must not mask the same-host tracking remote.
+    let mixed_host = vec![
+        ("my".to_string(), "https://github.com/me/openidea.git".to_string()),
+        ("my/fork".to_string(), "https://gitcode.com/other/openidea.git".to_string()),
+    ];
+    assert_eq!(
+        head_owner_candidates(&info, Some("my/fork/feat/x"), &mixed_host),
+        vec!["me", "l0ng-ai"]
+    );
+}
+
+#[test]
+fn encode_query_value_escapes_branch_and_owner_values() {
+    assert_eq!(
+        encode_query_value("muutot:feat/native-input-method-switching"),
+        "muutot%3Afeat%2Fnative-input-method-switching"
+    );
+    assert_eq!(encode_query_value("fix/#42 & 100%"), "fix%2F%2342%20%26%20100%25");
+    assert_eq!(encode_query_value("AZaz09-._~"), "AZaz09-._~");
+    assert_eq!(encode_query_value("feat/中文"), "feat%2F%E4%B8%AD%E6%96%87");
+}
+
+#[test]
+fn pick_pr_number_matches_branch_and_prefers_open() {
+    let pulls = vec![
+        serde_json::json!({"number": 30, "state": "closed", "head": {"ref": "feat/x", "repo": null}}),
+        serde_json::json!({"number": 20, "state": "open", "head": {"ref": "feat/x"}}),
+        serde_json::json!({"number": 25, "state": "open", "head": {"ref": "feat/x"}}),
+        serde_json::json!({"number": 99, "state": "open", "head": {"ref": "FEAT/X"}}),
+        serde_json::json!({"number": 98, "state": "open", "head": {"ref": "other"}}),
+        serde_json::json!({"state": "open", "head": {"ref": "feat/x"}}),
+        serde_json::json!({"number": 97, "state": "open"}),
+    ];
+    assert_eq!(pick_pr_number(&pulls, "feat/x"), Some(25));
+    // A closed PR whose fork was deleted (head.repo == null) still resolves
+    // when there is no open PR for the branch.
+    let closed_only = vec![
+        serde_json::json!({"number": 30, "state": "closed", "head": {"ref": "feat/x", "repo": null}}),
+        serde_json::json!({"number": 31, "state": "closed", "head": {"ref": "other"}}),
+    ];
+    assert_eq!(pick_pr_number(&closed_only, "feat/x"), Some(30));
+    assert_eq!(pick_pr_number(&pulls, ""), None);
+    assert_eq!(pick_pr_number(&pulls, "missing"), None);
+}
+
+fn fork_workspace_repo() -> openidea_plugin::RepositoryInfo {
+    openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("feat/native-input-method-switching".into()),
+        upstream: Some("muutot/feat/native-input-method-switching".into()),
+        remotes: vec![
+            ("muutot".into(), "ssh://ssh.github.com:443/muutot/openidea.git".into()),
+            ("muutot-https".into(), "https://github.com/muutot/openidea.git".into()),
+            ("origin".into(), "https://github.com/l0ng-ai/openidea.git".into()),
+            ("upstream-ssh".into(), "ssh://ssh.github.com:443/l0ng-ai/openidea.git".into()),
+        ],
+        ..Default::default()
+    }
+}
+
+/// Emulates the real GitHub API for PR #10442: the first unfiltered page has
+/// 100 newer PRs, but the fork-owner `head=` query returns #10442.
+fn fork_pr_fetch(
+    req: &openidea_plugin::HttpRequest,
+) -> Result<openidea_plugin::HttpResponse, openidea_plugin::Error> {
+    fn json(body: &str) -> Result<openidea_plugin::HttpResponse, openidea_plugin::Error> {
+        Ok(openidea_plugin::HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        })
+    }
+    if req.url.contains("/pulls?") {
+        if req.url.contains("head=muutot%3Afeat%2Fnative-input-method-switching") {
+            return json(concat!(
+                r#"[{"number":10442,"state":"open","head":{"ref":"feat/native-input-method-switching","#,
+                r#""label":"muutot:feat/native-input-method-switching"}}]"#
+            ));
+        }
+        if req.url.contains("head=") {
+            return json("[]");
+        }
+        let newer: Vec<serde_json::Value> = (0..100)
+            .map(|i| {
+                serde_json::json!({
+                    "number": 10643 - i,
+                    "state": "open",
+                    "head": {"ref": format!("feat/other-{i}")},
+                })
+            })
+            .collect();
+        return json(&serde_json::Value::Array(newer).to_string());
+    }
+    let accept = req
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("accept"))
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("");
+    if req.url.ends_with("/pulls/10442") && accept.contains("diff") {
+        return json("");
+    }
+    if req.url.ends_with("/pulls/10442") {
+        return json(r#"{"head":{"sha":"abc123"}}"#);
+    }
+    if req.url.contains("/pulls/10442/comments")
+        || req.url.contains("/issues/10442/comments")
+        || req.url.contains("/pulls/10442/reviews")
+    {
+        return json("[]");
+    }
+    Ok(openidea_plugin::HttpResponse {
+        status: 404,
+        headers: Vec::new(),
+        body: b"not found".to_vec(),
+    })
+}
+
+#[test]
+fn reload_resolves_fork_pr_with_head_filter() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.github.com", "project.read", "vcs.read",
+    ]);
+    mock.set_secret(TOKEN_GH, "gh_pat");
+    mock.set_vcs_repositories(vec![fork_workspace_repo()]);
+    mock.on_fetch(fork_pr_fetch);
+
+    let mut plugin = PrReviewLens::default();
+    let result = plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
+    assert!(result.contains("PR #10442"), "{result}");
+    assert!(result.contains("Loaded 0 review comments"), "{result}");
+
+    let requests = mock.requests();
+    let urls: Vec<&str> = requests.iter().map(|r| r.url.as_str()).collect();
+    assert!(
+        urls.iter().any(|u| u.contains("head=muutot%3Afeat%2Fnative-input-method-switching")),
+        "{urls:?}"
+    );
+    assert!(
+        urls.iter().all(|u| !(u.contains("/pulls?") && !u.contains("head="))),
+        "the head-filtered probe must resolve the PR without an unfiltered scan: {urls:?}"
+    );
+    assert!(requests.iter().all(|r| bearer_of(r) == Some("gh_pat")));
+
+    let saved: SavedState =
+        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
+    assert_eq!(saved.pr, Some(10442));
+    assert_eq!(saved.branch.as_deref(), Some("feat/native-input-method-switching"));
+    assert_eq!(saved.source.as_ref().map(|s| s.owner.as_str()), Some("l0ng-ai"));
+}
+
+#[test]
+fn reload_falls_back_to_paged_list_when_head_owner_unknown() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.github.com", "project.read", "vcs.read",
+    ]);
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("feat/orphan-pr".into()),
+        remotes: vec![("origin".into(), "https://github.com/l0ng-ai/openidea.git".into())],
+        ..Default::default()
+    }]);
+    let page1: Vec<serde_json::Value> = (0..100)
+        .map(|i| {
+            serde_json::json!({
+                "number": 2000 - i,
+                "state": "open",
+                "head": {"ref": format!("feat/other-{i}")},
+            })
+        })
+        .collect();
+    let page1_json = serde_json::Value::Array(page1).to_string();
+    mock.on_fetch(move |req| {
+        fn json(body: &str) -> Result<openidea_plugin::HttpResponse, openidea_plugin::Error> {
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: body.as_bytes().to_vec(),
+            })
+        }
+        if req.url.contains("/pulls?") {
+            if req.url.contains("head=") {
+                return json("[]");
+            }
+            if req.url.contains("page=2") {
+                return json(r#"[{"number":9001,"state":"open","head":{"ref":"feat/orphan-pr"}}]"#);
+            }
+            return json(&page1_json);
+        }
+        let accept = req
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("accept"))
+            .map(|(_, value)| value.as_str())
+            .unwrap_or("");
+        if req.url.ends_with("/pulls/9001") && accept.contains("diff") {
+            return json("");
+        }
+        if req.url.ends_with("/pulls/9001") {
+            return json(r#"{"head":{"sha":"def456"}}"#);
+        }
+        json("[]")
+    });
+
+    let mut plugin = PrReviewLens::default();
+    let result = plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
+    assert!(result.contains("PR #9001"), "{result}");
+    let urls: Vec<String> = mock.requests().iter().map(|r| r.url.clone()).collect();
+    assert!(urls.iter().any(|u| u.contains("head=l0ng-ai%3Afeat%2Forphan-pr")), "{urls:?}");
+    assert!(
+        urls.iter().any(|u| u.contains("sort=updated") && u.contains("page=1")),
+        "{urls:?}"
+    );
+    assert!(urls.iter().any(|u| u.contains("page=2")), "{urls:?}");
+    assert!(urls.iter().all(|u| !u.contains("page=3")), "must stop after a match: {urls:?}");
+}
+
+#[test]
+fn no_pr_error_reports_repo_and_bounds_requests() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.github.com", "project.read", "vcs.read",
+    ]);
+    let mut remotes: Vec<(String, String)> =
+        (0..6).map(|i| (format!("fork{i}"), format!("https://github.com/fork{i}/openidea.git"))).collect();
+    remotes.insert(0, ("origin".into(), "https://github.com/l0ng-ai/openidea.git".into()));
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("feat/no-pr".into()),
+        remotes,
+        ..Default::default()
+    }]);
+    let page = serde_json::Value::Array(
+        (0..100)
+            .map(|i| serde_json::json!({"number": 5000 - i, "state": "open", "head": {"ref": format!("feat/other-{i}")}}))
+            .collect(),
+    )
+    .to_string();
+    mock.on_fetch(move |req| {
+        if req.url.contains("/pulls?") {
+            let body = if req.url.contains("head=") { "[]" } else { page.as_str() };
+            return Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: body.as_bytes().to_vec(),
+            });
+        }
+        Ok(openidea_plugin::HttpResponse { status: 200, headers: Vec::new(), body: b"[]".to_vec() })
+    });
+
+    let mut plugin = PrReviewLens::default();
+    let err = plugin.run_command("reload", &mock.invocation(), None).unwrap_err().to_string();
+    assert!(err.contains("no PR found for branch \"feat/no-pr\""), "{err}");
+    assert!(err.contains("l0ng-ai/openidea"), "{err}");
+    assert!(err.contains("Set source repo / PR URL"), "{err}");
+    let urls: Vec<String> = mock.requests().iter().map(|r| r.url.clone()).collect();
+    let head_probes = urls.iter().filter(|u| u.contains("head=")).count();
+    let list_pages = urls.iter().filter(|u| u.contains("/pulls?") && !u.contains("head=")).count();
+    assert_eq!(head_probes, crate::api::MAX_HEAD_OWNER_PROBES, "{urls:?}");
+    assert_eq!(list_pages, crate::api::MAX_PULL_LIST_PAGES as usize, "{urls:?}");
+}
+
+#[test]
+fn set_source_repo_url_still_resolves_fork_pr() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.github.com", "project.read", "vcs.read",
+    ]);
+    mock.set_vcs_repositories(vec![fork_workspace_repo()]);
+    mock.on_fetch(fork_pr_fetch);
+    mock.answer_next_prompt(Some(&["https://github.com/l0ng-ai/openidea"]));
+
+    let mut plugin = PrReviewLens::default();
+    let result = plugin.run_command("set-source", &mock.invocation(), None).unwrap().unwrap();
+    assert!(result.contains("Source set to GitHub l0ng-ai/openidea PR (from branch)"), "{result}");
+    assert!(result.contains("PR #10442"), "{result}");
+    let saved: SavedState =
+        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
+    assert_eq!(saved.forced_pr, None);
+    assert_eq!(saved.source.as_ref().map(|s| s.owner.as_str()), Some("l0ng-ai"));
+}
+
+fn json_ok(body: &str) -> Result<openidea_plugin::HttpResponse, openidea_plugin::Error> {
+    Ok(openidea_plugin::HttpResponse {
+        status: 200,
+        headers: Vec::new(),
+        body: body.as_bytes().to_vec(),
+    })
+}
+
+fn github_info() -> RemoteInfo {
+    RemoteInfo {
+        host: Host::GitHub,
+        owner: "l0ng-ai".into(),
+        repo: "openidea".into(),
+        url_token: None,
+    }
+}
+
+#[test]
+fn resolve_prefers_open_pr_over_earlier_closed_owner_match() {
+    let mock = MockHost::install().with_capabilities(&["secrets", "net:api.github.com"]);
+    mock.on_fetch(|req| {
+        if req.url.contains("head=muutot%3Afeat%2Fx") {
+            json_ok(r#"[{"number":10,"state":"closed","head":{"ref":"feat/x"}}]"#)
+        } else if req.url.contains("head=l0ng-ai%3Afeat%2Fx") {
+            json_ok(r#"[{"number":20,"state":"open","head":{"ref":"feat/x"}}]"#)
+        } else {
+            json_ok("[]")
+        }
+    });
+    let owners = vec!["muutot".to_string()];
+    let got = resolve_pr_with_owners("feat/x", &github_info(), &owners).unwrap();
+    assert_eq!(got, Some(20));
+    let urls: Vec<String> = mock.requests().iter().map(|r| r.url.clone()).collect();
+    assert_eq!(urls.len(), 2, "{urls:?}");
+    assert!(urls[0].contains("head=muutot%3Afeat%2Fx"), "{urls:?}");
+    assert!(urls[1].contains("head=l0ng-ai%3Afeat%2Fx"), "{urls:?}");
+}
+
+#[test]
+fn resolve_prefers_open_pr_on_later_fallback_page() {
+    let mock = MockHost::install().with_capabilities(&["secrets", "net:api.github.com"]);
+    let page1 = serde_json::Value::Array(
+        (0..100)
+            .map(|i| {
+                if i == 0 {
+                    serde_json::json!({"number": 30, "state": "closed", "head": {"ref": "feat/y"}})
+                } else {
+                    serde_json::json!({
+                        "number": 300 - i,
+                        "state": "open",
+                        "head": {"ref": format!("feat/other-{i}")},
+                    })
+                }
+            })
+            .collect(),
+    )
+    .to_string();
+    mock.on_fetch(move |req| {
+        if req.url.contains("head=") {
+            json_ok("[]")
+        } else if req.url.contains("page=2") {
+            json_ok(r#"[{"number":40,"state":"open","head":{"ref":"feat/y"}}]"#)
+        } else {
+            json_ok(&page1)
+        }
+    });
+    let got = resolve_pr_with_owners("feat/y", &github_info(), &[]).unwrap();
+    assert_eq!(got, Some(40));
+    let urls: Vec<String> = mock.requests().iter().map(|r| r.url.clone()).collect();
+    assert!(urls.iter().any(|u| u.contains("sort=updated") && u.contains("page=1")), "{urls:?}");
+    assert!(urls.iter().any(|u| u.contains("page=2")), "{urls:?}");
+    assert!(urls.iter().all(|u| !u.contains("page=3")), "{urls:?}");
+}
+
+#[test]
+fn short_fallback_page_stops_pagination() {
+    let mock = MockHost::install().with_capabilities(&["secrets", "net:api.github.com"]);
+    mock.on_fetch(|req| {
+        if req.url.contains("head=") {
+            json_ok("[]")
+        } else if req.url.contains("page=1") {
+            json_ok(r#"[{"number":1,"state":"open","head":{"ref":"other"}}]"#)
+        } else {
+            json_ok("[]")
+        }
+    });
+    assert_eq!(resolve_pr_with_owners("feat/none", &github_info(), &[]).unwrap(), None);
+    let urls: Vec<String> = mock.requests().iter().map(|r| r.url.clone()).collect();
+    let list_urls: Vec<&String> = urls.iter().filter(|u| !u.contains("head=")).collect();
+    assert_eq!(list_urls.len(), 1, "{urls:?}");
+    assert!(list_urls[0].contains("page=1"), "{urls:?}");
+}
+
+#[test]
+fn resolve_reports_unexpected_pr_list_body() {
+    let mock = MockHost::install().with_capabilities(&["secrets", "net:api.github.com"]);
+    mock.on_fetch(|_| json_ok("not json"));
+    let err = resolve_pr_with_owners("feat/x", &github_info(), &[]).unwrap_err().to_string();
+    assert!(err.contains("GitHub returned an unexpected PR list"), "{err}");
+    assert!(err.contains("not json"), "{err}");
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[test]
+fn resolve_stops_between_requests_when_cancelled() {
+    let mock = MockHost::install().with_capabilities(&["secrets", "net:api.github.com"]);
+    mock.on_fetch(|_| json_ok("[]"));
+    let mut checks = 0;
+    let owners = vec!["muutot".to_string()];
+    let err = crate::api::resolve_pr_with_owners_cancellable("feat/x", &github_info(), &owners, || {
+        checks += 1;
+        checks > 1
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("cancelled"), "{err}");
+    assert_eq!(checks, 2);
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[test]
+fn gitcode_branch_resolution_keeps_single_legacy_list_request() {
+    let mock = MockHost::install().with_capabilities(&["secrets", "net:api.gitcode.com"]);
+    mock.on_fetch(|req| {
+        if req.url.ends_with("/pulls?state=all&per_page=100") {
+            json_ok(r#"[{"number":7,"state":"open","head":{"ref":"feat/gc"}}]"#)
+        } else {
+            json_ok("[]")
+        }
+    });
+    let gc = RemoteInfo {
+        host: Host::GitCode,
+        owner: "o".into(),
+        repo: "r".into(),
+        url_token: None,
+    };
+    let owners = vec!["fork".to_string()];
+    let got = resolve_pr_with_owners("feat/gc", &gc, &owners).unwrap();
+    assert_eq!(got, Some(7));
+    let urls: Vec<String> = mock.requests().iter().map(|r| r.url.clone()).collect();
+    assert_eq!(
+        urls,
+        vec!["https://api.gitcode.com/api/v5/repos/o/r/pulls?state=all&per_page=100"]
+    );
+}
+
+#[test]
+fn detached_head_reports_actionable_branch_error() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.github.com", "project.read", "vcs.read",
+    ]);
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: None,
+        remotes: vec![("origin".into(), "https://github.com/l0ng-ai/openidea.git".into())],
+        ..Default::default()
+    }]);
+    let mut plugin = PrReviewLens::default();
+    let err = plugin.run_command("reload", &mock.invocation(), None).unwrap_err().to_string();
+    assert!(err.contains("no branch checked out"), "{err}");
+    assert!(err.contains("Set source repo / PR URL"), "{err}");
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn pr_less_branch_auto_reload_is_not_replayed_on_every_vcs_event() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.github.com", "project.read", "vcs.read",
+    ]);
+    fn repo(branch: &str) -> openidea_plugin::RepositoryInfo {
+        openidea_plugin::RepositoryInfo {
+            root: "/project".into(),
+            branch: Some(branch.into()),
+            remotes: vec![("origin".into(), "https://github.com/l0ng-ai/openidea.git".into())],
+            ..Default::default()
+        }
+    }
+    mock.set_vcs_repositories(vec![repo("feat/no-pr")]);
+    mock.on_fetch(|_| json_ok("[]"));
+    let saved = SavedState {
+        branch: Some("old-branch".into()),
+        ..SavedState::default()
+    };
+    openidea_plugin::host::storage::set(&state_key(), &serde_json::to_string(&saved).unwrap()).unwrap();
+
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    plugin.handle_events(&[openidea_plugin::Event::VcsChanged("commit".into())], &inv);
+    let first_requests = mock.requests().len();
+    assert_eq!(first_requests, 2, "base head probe + short fallback page");
+    let stored: SavedState =
+        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
+    assert_eq!(stored.branch.as_deref(), Some("old-branch"));
+    assert_eq!(stored.failed_branch.as_deref(), Some("feat/no-pr"));
+    assert_eq!(mock.notifications().len(), 1, "one error notification");
+
+    // Another VCS event on the same PR-less branch must not replay the scan.
+    plugin.handle_events(&[openidea_plugin::Event::VcsChanged("commit".into())], &inv);
+    assert_eq!(mock.requests().len(), first_requests);
+    assert_eq!(mock.notifications().len(), 1);
+
+    // Manual Reload still retries and still reports the actionable error.
+    let err = plugin.run_command("reload", &mock.invocation(), None).unwrap_err().to_string();
+    assert!(err.contains("no PR found for branch \"feat/no-pr\""), "{err}");
+    assert_eq!(mock.requests().len(), first_requests + 2);
+
+    // A different branch gets its own automatic attempt.
+    mock.set_vcs_repositories(vec![repo("feat/other")]);
+    plugin.handle_events(&[openidea_plugin::Event::VcsChanged("checkout".into())], &inv);
+    assert_eq!(mock.requests().len(), first_requests + 4);
+    let stored: SavedState =
+        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
+    assert_eq!(stored.failed_branch.as_deref(), Some("feat/other"));
+}

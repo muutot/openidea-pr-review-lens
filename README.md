@@ -8,8 +8,8 @@ Clone 一个 PR 分支后，把托管平台上**针对某一行的 review 评论
 
 | 平台 | Remote 形式 | API | 行号来源 | Token |
 |---|---|---|---|---|
-| GitHub | `github.com/...` / `git@github.com:` | REST v3 `api.github.com` | `line` / `original_line` | keychain secret `gh`（可选） |
-| GitCode | `gitcode.com/...` / `git@gitcode.com:` | REST v5 `api.gitcode.com/api/v5` | `diff_position.start_new_line` | **优先从 remote URL 提取**，否则 keychain secret `gitcode` |
+| GitHub | `https://github.com/...` / `git@github.com:` / `ssh://[git@]github.com[:port]/...` / `ssh://[git@]ssh.github.com:443/...` | REST v3 `api.github.com` | `line` / `original_line` | keychain secret `gh`（可选） |
+| GitCode | `https://gitcode.com/...` / `git@gitcode.com:` / `ssh://[git@]gitcode.com/...` | REST v5 `api.gitcode.com/api/v5` | `diff_position.start_new_line` | **优先从 remote URL 提取**，否则 keychain secret `gitcode` |
 
 GitCode 的评论字段跟 GitHub 完全不同（行级评论是 `comment_type=diff_comment` + `diff_file` + `diff_position.start_new_line`），插件分别解析，不做假设。
 
@@ -30,7 +30,8 @@ git@gitcode.com:owner/repo.git                    →  用 keychain 的 gitcode 
 
 1. 分支名带数字：`pr-123`、`pull/456`、`refs/pull/789/head`、`pr/12-xxx` → 直接解析。
 2. 否则按平台反查：
-   - GitHub：`GET /pulls?head={owner}:{branch}`
+   - GitHub：先按候选 **head owner** 逐个查 `GET /repos/{base_owner}/{repo}/pulls?state=all&head={head_owner}:{branch}`（候选顺序：分支 tracking remote → `origin` → 源仓库 owner → 其他同 host remote，owner 来自 remote URL，含 `ssh://` 形式）。fork PR 的 head owner 不是 base owner，只用 base owner 会漏。
+   - GitHub 都没命中时：分页扫描 `GET /pulls?state=all&sort=updated&direction=desc&per_page=100&page=N`（最多 5 页），按 `head.ref == 分支名` 匹配。匹配结果优先 open：探测/翻页遇到 open 立即采用，遇到 closed 会继续探测和翻页找 open；同一响应内取编号最大的。
    - GitCode：`GET /pulls?state=all&per_page=100`，按 `head.ref == 分支名` 匹配
 
 ## 主动指定源仓库（fork / 上游场景）
@@ -70,6 +71,7 @@ clone / checkout PR 分支 → `vcs-changed` 事件触发自动加载；或运�
 
 - **行号**：GitCode 用 `start_new_line`，GitHub 用 `line`。若 checkout 的是合并后代码而非 PR head，行号可能对不上——这是平台 review comment 的性质。
 - **评论分页**：评论列表最多拉取 20 页（每页 100 条）；GitCode 行评论优先用列表里的 `diff_file`/`diff_position`，缺失时才逐条 detail 请求。
+- **PR 反查**：GitHub 的候选 head owner 最多探测 4 个，未命中时只回退扫描最近更新的 5 页（500 条）PR，因此一次反查最多 4 次 head 探测 + 5 页列表（9 个请求）；没有 PR 的分支自动重载失败后，同一分支上的 `vcs-changed` 事件不会反复重扫（手动 Reload 或切换分支会重试），匿名限流下建议配置 `gh` token。更老的 PR 请用 **Set source repo / PR URL…** 钉住 PR URL，或把分支命名成 `pr-<号>`。
 
 - **没在真 IDE 上对真实 PR 跑过端到端**：验证只到单测 + `openidea-plugin check`。需要你装了之后确认（真机验证会起应用，按你的规矩先问）。
 - **GitHub Enterprise / GitCode 私有化部署**：URL 写死公共 API，不支持。
@@ -89,8 +91,8 @@ clone / checkout PR 分支 → `vcs-changed` 事件触发自动加载；或运�
 ## 验证
 
 ```sh
-cargo test --manifest-path Cargo.toml    # 30 passed
+cargo test --manifest-path Cargo.toml    # 46 passed
 cargo build --target wasm32-wasip2 --release
 ```
 
-单测覆盖：分支解析、remote 解析（含 URL token）、源 URL/PR 链接解析、GitHub 评论解析、GitCode 评论解析（含对象型 diff_file）、Markdown hover、同行多评论合并、unified diff / GitCode patch 的改动行解析、PR head SHA 解析、两平台新建评论 payload、HTML 局部更新协议（无 iframe 重建、detail 数据注入与 JSON 转义）。
+单测覆盖：分支解析、remote 解析（含 ssh:// 与 URL token）、源 URL/PR 链接解析、PR 反查（候选 head owner、编码 `head=` 探针、分页回退与跨响应 open 优先、取消/请求上限、空分支与错误提示、PR-less 分支自动重试抑制、GitCode 单请求兼容）、GitHub 评论解析、GitCode 评论解析（含对象型 diff_file）、Markdown hover、同行多评论合并、unified diff / GitCode patch 的改动行解析、PR head SHA 解析、两平台新建评论 payload、HTML 局部更新协议（无 iframe 重建、detail 数据注入与 JSON 转义）。

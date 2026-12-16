@@ -42,43 +42,87 @@ pub struct RemoteInfo {
     pub url_token: Option<String>,
 }
 
-/// Parse a git remote into a platform + owner/repo + URL-embedded token.
-/// Handles https (with optional `oauth2:TOKEN@` userinfo) and git@ SSH forms.
-pub fn remote_info(remote: &str) -> Option<RemoteInfo> {
-    let r = remote.trim();
-    let (host, rest) = if let Some(rest) = r.strip_prefix("git@github.com:") {
-        (Host::GitHub, rest)
-    } else if let Some(rest) = r.strip_prefix("git@gitcode.com:") {
-        (Host::GitCode, rest)
-    } else if let Some(rest) = r.strip_prefix("https://") {
-        // userinfo precedes the host: `oauth2:TOKEN@gitcode.com/owner/repo`
-        let (url_token, rest) = extract_userinfo(rest);
-        let (host, path) = rest
-            .strip_prefix("github.com/")
-            .map(|s| (Host::GitHub, s))
-            .or_else(|| rest.strip_prefix("gitcode.com/").map(|s| (Host::GitCode, s)))?;
-        return build_info(host, path, url_token);
-    } else {
-        return None;
-    };
-    build_info(host, rest, None)
+/// Raw parts of a parsed git remote URL.
+struct ParsedRemote {
+    host: Host,
+    path: String,
+    /// Only https userinfo can carry a token; SSH `git@` is never a token.
+    url_token: Option<String>,
 }
 
-fn extract_userinfo(path: &str) -> (Option<String>, &str) {
-    // `oauth2:TOKEN@owner/repo` or `TOKEN@owner/repo`
-    if let Some(at) = path.find('@') {
-        let user = &path[..at];
-        let token = user.rsplit(':').next().unwrap_or(user).to_owned();
-        (if token.is_empty() { None } else { Some(token) }, &path[at + 1..])
-    } else {
-        (None, path)
+fn host_from_name(name: &str) -> Option<Host> {
+    match name.to_ascii_lowercase().as_str() {
+        "github.com" | "ssh.github.com" => Some(Host::GitHub),
+        "gitcode.com" => Some(Host::GitCode),
+        _ => None,
     }
 }
 
+/// Parse a git remote URL into host + `owner/repo[/...]` path + optional token.
+/// Understands https, ssh://, git+ssh://, ssh+git://, git:// and scp-like
+/// `[user@]host:owner/repo` forms. Host names are matched case-insensitively
+/// and an optional `:port` is accepted on scheme URLs.
+fn parse_remote(raw: &str) -> Option<ParsedRemote> {
+    let r = raw.trim();
+    if let Some((scheme, rest)) = r.split_once("://") {
+        let scheme = scheme.to_ascii_lowercase();
+        let is_https = scheme == "https";
+        let is_git_transport =
+            is_https || matches!(scheme.as_str(), "ssh" | "git+ssh" | "ssh+git" | "git");
+        if !is_git_transport {
+            return None;
+        }
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        // Userinfo precedes the host: `oauth2:TOKEN@gitcode.com`. Split at the
+        // last `@` so the host and the credential use the same boundary.
+        let (userinfo, hostport) = match authority.rsplit_once('@') {
+            Some((userinfo, hostport)) => (Some(userinfo), hostport),
+            None => (None, authority),
+        };
+        let (host_name, port) = match hostport.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (hostport, None),
+        };
+        if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+            return None;
+        }
+        let host = host_from_name(host_name)?;
+        let url_token = if is_https { userinfo.and_then(extract_https_token) } else { None };
+        let path = rest.get(authority_end..).unwrap_or("");
+        return Some(ParsedRemote { host, path: path.to_owned(), url_token });
+    }
+    // SCP-like `[user@]host:owner/repo(.git)`.
+    let (hostpart, path) = r.split_once(':')?;
+    let host_name = hostpart.rsplit('@').next().unwrap_or(hostpart);
+    let host = host_from_name(host_name)?;
+    Some(ParsedRemote { host, path: path.to_owned(), url_token: None })
+}
+
+/// Parse a git remote into a platform + owner/repo + URL-embedded token.
+/// Handles https (with optional `oauth2:TOKEN@` userinfo), ssh:// (including
+/// the credential-stripped `ssh://ssh.github.com:443/...` form the host
+/// returns) and scp-like `git@host:owner/repo` forms.
+pub fn remote_info(remote: &str) -> Option<RemoteInfo> {
+    let parsed = parse_remote(remote)?;
+    build_info(parsed.host, &parsed.path, parsed.url_token)
+}
+
+fn extract_https_token(userinfo: &str) -> Option<String> {
+    // `oauth2:TOKEN` or a bare `TOKEN`; the host only treats https userinfo
+    // as a credential (SSH `git@` is a user name, not a token).
+    let token = userinfo.rsplit(':').next().unwrap_or(userinfo);
+    if token.is_empty() { None } else { Some(token.to_owned()) }
+}
+
 fn build_info(host: Host, path: &str, url_token: Option<String>) -> Option<RemoteInfo> {
-    let path = path.trim_end_matches(".git").trim_end_matches('/').trim_start_matches('/');
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path).trim_matches('/');
     let mut it = path.split('/');
-    Some(RemoteInfo { host, owner: it.next()?.to_owned(), repo: it.next()?.to_owned(), url_token })
+    let owner = it.next().filter(|s| !s.is_empty())?.to_owned();
+    let repo = it.next().filter(|s| !s.is_empty())?.to_owned();
+    Some(RemoteInfo { host, owner, repo, url_token })
 }
 
 /// Parse a user-supplied source: a repo URL or a PR URL. Returns the repo info
@@ -86,26 +130,15 @@ fn build_info(host: Host, path: &str, url_token: Option<String>) -> Option<Remot
 ///   https://github.com/o/r/pull/123
 ///   https://gitcode.com/o/r/pulls/123   (also /pull/123)
 ///   https://oauth2:TOKEN@gitcode.com/o/r.git
+///   ssh://git@github.com/o/r/pull/123 and scp-like git@github.com:o/r.git
 pub fn parse_source_url(text: &str) -> Option<(RemoteInfo, Option<u32>)> {
-    let t = text.trim();
-    let (host, path, tok) = if let Some(rest) = t.strip_prefix("https://") {
-        let (tok, rest) = extract_userinfo(rest);
-        let (h, path) = rest
-            .strip_prefix("github.com/")
-            .map(|s| (Host::GitHub, s))
-            .or_else(|| rest.strip_prefix("gitcode.com/").map(|s| (Host::GitCode, s)))?;
-        (h, path.to_owned(), tok)
-    } else if let Some(rest) = t.strip_prefix("git@github.com:") {
-        (Host::GitHub, rest.to_owned(), None)
-    } else if let Some(rest) = t.strip_prefix("git@gitcode.com:") {
-        (Host::GitCode, rest.to_owned(), None)
-    } else {
-        return None;
-    };
-    let path = path.trim_end_matches(".git").trim_end_matches('/');
+    let parsed = parse_remote(text)?;
+    let path = parsed.path.split(['?', '#']).next().unwrap_or("");
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path).trim_matches('/');
     let mut parts = path.split('/');
-    let owner = parts.next()?.to_owned();
-    let repo = parts.next()?.to_owned();
+    let owner = parts.next().filter(|s| !s.is_empty())?.to_owned();
+    let repo = parts.next().filter(|s| !s.is_empty())?.to_owned();
     let mut pr = None;
     while let Some(seg) = parts.next() {
         if seg == "pull" || seg == "pulls" {
@@ -113,7 +146,62 @@ pub fn parse_source_url(text: &str) -> Option<(RemoteInfo, Option<u32>)> {
             break;
         }
     }
-    Some((RemoteInfo { host, owner, repo, url_token: tok }, pr))
+    Some((RemoteInfo { host: parsed.host, owner, repo, url_token: parsed.url_token }, pr))
+}
+
+/// Candidate head-repo owners for `branch`, most likely first: the remote the
+/// branch tracks (from `RepositoryInfo.upstream`), `origin`, the configured
+/// base/source owner, then any other remotes on the same host. Owners are
+/// de-duplicated case-insensitively because GitHub owner names are
+/// case-insensitive. Used to build GitHub `head={owner}:{branch}` filters —
+/// filtering by the base owner alone misses every fork PR.
+pub fn head_owner_candidates(
+    info: &RemoteInfo,
+    upstream: Option<&str>,
+    remotes: &[(String, String)],
+) -> Vec<String> {
+    fn push(out: &mut Vec<String>, owner: &str) {
+        let owner = owner.trim();
+        if owner.is_empty()
+            || owner.chars().any(|c| c.is_control() || c.is_whitespace() || c == ':')
+            || out.iter().any(|o| o.eq_ignore_ascii_case(owner))
+        {
+            return;
+        }
+        out.push(owner.to_owned());
+    }
+    fn remote_owner(url: &str, host: Host) -> Option<String> {
+        remote_info(url).filter(|r| r.host == host).map(|r| r.owner)
+    }
+    let mut out = Vec::new();
+    if let Some(upstream) = upstream.map(|u| u.strip_prefix("refs/remotes/").unwrap_or(u)) {
+        // Upstream is a short remote-tracking name (`remote/branch`), and
+        // remote names may themselves contain '/': match the longest prefix.
+        let tracking = remotes
+            .iter()
+            .filter(|(name, url)| {
+                !name.is_empty()
+                    && (upstream == name
+                        || upstream.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('/')))
+                    && remote_owner(url, info.host).is_some()
+            })
+            .max_by_key(|(name, _)| name.len());
+        if let Some(owner) = tracking.and_then(|(_, url)| remote_owner(url, info.host)) {
+            push(&mut out, &owner);
+        }
+    }
+    if let Some((_, url)) = remotes.iter().find(|(name, _)| name == "origin") {
+        if let Some(owner) = remote_owner(url, info.host) {
+            push(&mut out, &owner);
+        }
+    }
+    push(&mut out, &info.owner);
+    for (_, url) in remotes {
+        if let Some(owner) = remote_owner(url, info.host) {
+            push(&mut out, &owner);
+        }
+    }
+    out
 }
 
 /// A reply in a review thread (GitHub comments carry `in_reply_to_id`).
@@ -187,19 +275,9 @@ pub fn pr_from_branch(branch: &str) -> Option<u32> {
     None
 }
 
-/// Parse `owner/repo` from a git remote URL (https or git@ssh).
+/// Parse `owner/repo` from a git remote URL (any form understood by [`remote_info`]).
 pub fn owner_repo(remote: &str) -> Option<(String, String)> {
-    let r = remote.trim();
-    let path = if let Some(rest) = r.strip_prefix("git@github.com:") {
-        rest
-    } else if let Some(rest) = r.strip_prefix("https://github.com/") {
-        rest
-    } else {
-        return None;
-    };
-    let path = path.trim_end_matches(".git").trim_end_matches('/');
-    let mut it = path.split('/');
-    Some((it.next()?.to_owned(), it.next()?.to_owned()))
+    remote_info(remote).map(|r| (r.owner, r.repo))
 }
 
 #[derive(Debug, Deserialize)]

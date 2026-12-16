@@ -169,7 +169,7 @@ impl Plugin for PrReviewLens {
             Event::Other { kind, .. } => kind == "vcs-changed",
             _ => false,
         });
-        if vcs_event && branch_changed_since_cache() {
+        if vcs_event && crate::state::auto_reload_needed() {
             match self.load() {
                 Ok(_) => {}
                 Err(e) => host::notify(

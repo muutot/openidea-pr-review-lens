@@ -163,22 +163,204 @@ pub fn api_post_json(url: &str, info: &RemoteInfo, body: &str) -> Result<String,
     Ok(resp.text())
 }
 
-/// Resolve the PR number from a branch name, falling back to the host's
-/// PR-list endpoint (matching `head.ref`).
+/// Maximum candidate head-owner `head=` probes per resolution. The tracking
+/// remote, origin and base owner are ordered first, so this only bounds
+/// unusual repos with many remotes.
+pub(crate) const MAX_HEAD_OWNER_PROBES: usize = 4;
+/// Maximum pages scanned by the unfiltered pull-list fallback (100 per page).
+pub(crate) const MAX_PULL_LIST_PAGES: u32 = 5;
+
+/// Percent-encode a URI query value (RFC 3986 unreserved bytes only). Branch
+/// names may contain `#`, `&`, `+`, `%` and non-ASCII characters, all of which
+/// must be encoded inside `head=owner:branch`.
+pub fn encode_query_value(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+/// Pick the best match for `branch` from a single pulls-list JSON response,
+/// returning `(is_open, number)`. Branch matching is case-sensitive (GitHub
+/// refs are). Among matches prefer an open PR, then the highest number so API
+/// ordering does not shift the result. A closed PR may have `head.repo == null`
+/// after its fork was deleted, so only `head.ref` is required.
+fn pick_pr_candidate(pulls: &[serde_json::Value], branch: &str) -> Option<(bool, u32)> {
+    if branch.is_empty() {
+        return None;
+    }
+    let mut best_open: Option<u32> = None;
+    let mut best_any: Option<u32> = None;
+    for p in pulls {
+        let Some(head) = p.get("head") else { continue };
+        if head.get("ref").and_then(|r| r.as_str()) != Some(branch) {
+            continue;
+        }
+        let Some(number) = p.get("number").and_then(|n| n.as_u64()).and_then(|n| u32::try_from(n).ok())
+        else {
+            continue;
+        };
+        best_any = Some(best_any.map_or(number, |n| n.max(number)));
+        if p.get("state").and_then(|s| s.as_str()) == Some("open") {
+            best_open = Some(best_open.map_or(number, |n| n.max(number)));
+        }
+    }
+    match best_open {
+        Some(n) => Some((true, n)),
+        None => best_any.map(|n| (false, n)),
+    }
+}
+
+/// Pick the PR number for `branch` from a pulls-list JSON array. Prefer an open
+/// PR, then the highest number; see [`pick_pr_candidate`].
+pub fn pick_pr_number(pulls: &[serde_json::Value], branch: &str) -> Option<u32> {
+    pick_pr_candidate(pulls, branch).map(|(_, number)| number)
+}
+
+fn parse_pulls_body(body: &str, info: &RemoteInfo) -> Result<Vec<serde_json::Value>, Error> {
+    serde_json::from_str(body).map_err(|_| {
+        Error::Invalid(format!(
+            "{} returned an unexpected PR list: {}",
+            info.host.label(),
+            body.chars().take(120).collect::<String>()
+        ))
+    })
+}
+
+/// Resolve the PR number from a branch name using only the configured base
+/// owner (compatibility wrapper for callers without repository remotes).
 pub fn resolve_pr(branch: &str, info: &RemoteInfo) -> Result<Option<u32>, Error> {
+    resolve_pr_with_owners(branch, info, &[])
+}
+
+/// Resolve the PR number from a branch name.
+///
+/// GitHub: probe candidate *head* owners (from the branch's tracking remote,
+/// origin and other remotes) with `head={owner}:{branch}` first. Filtering by
+/// the base owner misses fork PRs, and scanning an unfiltered page misses PRs
+/// older than the newest 100 on busy repositories. If no probe matches, scan
+/// a bounded number of recently-updated list pages and match `head.ref`.
+/// An open PR is preferred over a closed one: a closed match is kept while
+/// remaining probes/pages are checked, and an open match returns immediately.
+/// GitCode keeps its single list request.
+pub fn resolve_pr_with_owners(
+    branch: &str,
+    info: &RemoteInfo,
+    head_owners: &[String],
+) -> Result<Option<u32>, Error> {
+    resolve_pr_inner(branch, info, head_owners, &mut || false)
+}
+
+/// Resolve with a cancellation check run before every HTTP request, so long
+/// probe/fallback scans stop promptly when the host task is cancelled.
+pub(crate) fn resolve_pr_with_owners_cancellable<F: FnMut() -> bool>(
+    branch: &str,
+    info: &RemoteInfo,
+    head_owners: &[String],
+    mut cancelled: F,
+) -> Result<Option<u32>, Error> {
+    resolve_pr_inner(branch, info, head_owners, &mut cancelled)
+}
+
+fn resolve_pr_inner(
+    branch: &str,
+    info: &RemoteInfo,
+    head_owners: &[String],
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<Option<u32>, Error> {
     if let Some(n) = pr_from_branch(branch) {
         return Ok(Some(n));
     }
-    // Match by head.ref alone — a PR is usually opened from a fork
-    // (muutot:feature → l0ng-ai:main), so filtering `head=<base owner>:<branch>`
-    // misses it. Same branch match for both hosts.
-    let url = format!("{}/repos/{}/{}/pulls?state=all&per_page=100", info.host.api_base(), info.owner, info.repo);
-    let body = api_get(&url, info.url_token.as_deref(), info)?;
-    let pulls: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap_or_default();
-    Ok(pulls
-        .iter()
-        .find(|p| p.get("head").and_then(|h| h.get("ref")).and_then(|r| r.as_str()) == Some(branch))
-        .and_then(|p| p.get("number").and_then(|n| n.as_u64()))
-        .and_then(|n| u32::try_from(n).ok()))
+    if branch.is_empty() {
+        return Ok(None);
+    }
+    let mut best_closed: Option<u32> = None;
+    let mut note = |pulls: &[serde_json::Value]| -> Option<u32> {
+        match pick_pr_candidate(pulls, branch) {
+            Some((true, n)) => Some(n),
+            Some((false, n)) => {
+                best_closed = Some(best_closed.map_or(n, |b| b.max(n)));
+                None
+            }
+            None => None,
+        }
+    };
+    if info.host == Host::GitHub {
+        // A `head=` value without a non-empty `owner:` prefix is silently
+        // ignored by GitHub and returns an unfiltered page; never send one.
+        let mut owners: Vec<&str> = Vec::new();
+        for owner in head_owners.iter().map(String::as_str).chain(std::iter::once(info.owner.as_str())) {
+            let owner = owner.trim();
+            if owner.is_empty()
+                || owner.chars().any(|c| c.is_control() || c.is_whitespace() || c == ':')
+                || owners.iter().any(|o| o.eq_ignore_ascii_case(owner))
+            {
+                continue;
+            }
+            owners.push(owner);
+            if owners.len() >= MAX_HEAD_OWNER_PROBES {
+                break;
+            }
+        }
+        for owner in owners {
+            if cancelled() {
+                return Err(Error::Invalid("cancelled".into()));
+            }
+            let head = format!("{}%3A{}", encode_query_value(owner), encode_query_value(branch));
+            let url = format!(
+                "{}/repos/{}/{}/pulls?state=all&head={head}&per_page=100",
+                info.host.api_base(),
+                info.owner,
+                info.repo
+            );
+            let body = api_get(&url, info.url_token.as_deref(), info)?;
+            let pulls = parse_pulls_body(&body, info)?;
+            if let Some(n) = note(&pulls) {
+                return Ok(Some(n));
+            }
+        }
+    }
+    for page in 1..=MAX_PULL_LIST_PAGES {
+        if cancelled() {
+            return Err(Error::Invalid("cancelled".into()));
+        }
+        let url = match info.host {
+            Host::GitHub => format!(
+                "{}/repos/{}/{}/pulls?state=all&sort=updated&direction=desc&per_page=100&page={page}",
+                info.host.api_base(),
+                info.owner,
+                info.repo
+            ),
+            Host::GitCode => {
+                if page > 1 {
+                    break;
+                }
+                format!(
+                    "{}/repos/{}/{}/pulls?state=all&per_page=100",
+                    info.host.api_base(),
+                    info.owner,
+                    info.repo
+                )
+            }
+        };
+        let body = api_get(&url, info.url_token.as_deref(), info)?;
+        let pulls = parse_pulls_body(&body, info)?;
+        if let Some(n) = note(&pulls) {
+            return Ok(Some(n));
+        }
+        if pulls.len() < 100 {
+            break;
+        }
+    }
+    Ok(best_closed)
 }
 

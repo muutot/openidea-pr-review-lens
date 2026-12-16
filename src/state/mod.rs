@@ -27,6 +27,11 @@ pub struct SavedState {
     /// branch. Without this, switching branches silently shows stale comments.
     #[serde(default)]
     pub branch: Option<String>,
+    /// Branch whose last automatic resolution failed (no PR or network error).
+    /// Suppresses repeated full probe/fallback scans from `vcs-changed` events
+    /// while the same branch stays checked out; manual Reload still retries.
+    #[serde(default)]
+    pub failed_branch: Option<String>,
     /// PR-head diff lines cached by Reload, used for the "+" gutter button.
     #[serde(default)]
     pub diff: Option<DiffCache>,
@@ -110,6 +115,34 @@ pub fn branch_changed_since_cache() -> bool {
         .and_then(|r| r.branch)
         .unwrap_or_default();
     cached != &current
+}
+
+/// Whether a `vcs-changed` event should trigger an automatic load: the branch
+/// changed since the cache, and that same branch has not already failed
+/// automatic resolution. Manual Reload bypasses this check and retries.
+pub(crate) fn auto_reload_needed() -> bool {
+    let state = load_state();
+    let Some(cached) = state.branch.as_ref() else { return false };
+    let current = host::invoking_project()
+        .and_then(|p| p.vcs_repository_at(".").ok().flatten())
+        .and_then(|r| r.branch)
+        .unwrap_or_default();
+    cached != &current
+        && (current.is_empty() || state.failed_branch.as_deref() != Some(current.as_str()))
+}
+
+/// Record the branch whose automatic resolution failed. Preserves the rest of
+/// the cached state so a later checkout back still knows its baseline branch.
+pub(crate) fn remember_failed_branch(branch: &str) {
+    if branch.is_empty() {
+        return;
+    }
+    let mut state = load_state();
+    if state.failed_branch.as_deref() == Some(branch) {
+        return;
+    }
+    state.failed_branch = Some(branch.to_owned());
+    save_state(&state);
 }
 
 pub fn bool_setting(key: &str, default: bool) -> bool {
