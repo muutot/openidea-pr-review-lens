@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "pr-review-lens"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "openidea-plugin",
  "serde",
