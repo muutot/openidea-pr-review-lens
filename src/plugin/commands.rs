@@ -57,6 +57,14 @@ impl Plugin for PrReviewLens {
                     ..state
                 });
                 self.invalidate_gutter_cache();
+                // Patch any already-open frame in place: the list's reply
+                // counts and the detail thread's reply cards. Without this the
+                // command updated storage while the panel kept showing the old
+                // reply-less thread.
+                self.push_list_comments();
+                if self.showing_comment.is_some() {
+                    self.push_detail(None);
+                }
                 match error {
                     Some(e) => Ok(Some(format!("Loaded replies for {n} comment(s); stopped early: {e}"))),
                     None => Ok(Some(format!("Loaded replies for {n} comment(s)."))),

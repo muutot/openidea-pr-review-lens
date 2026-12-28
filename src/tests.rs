@@ -99,6 +99,402 @@ fn github_general_comment_endpoint_failure_is_reported() {
     assert!(mock.notifications().iter().any(|n| n.body.contains("PR conversation comments")));
 }
 
+/// Shared GitCode reload fixture: branch `pr-7` on gitcode.com/o/r, a stub
+/// PR head, the v5 comment list `comments_json`, and v4 discussions served
+/// by `discussions(url)`.
+fn gitcode_reload_mock(
+    comments_json: &'static str,
+    discussions: impl Fn(&str) -> String + 'static,
+) -> MockHost {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("pr-7".into()),
+        remotes: vec![("origin".into(), "https://gitcode.com/o/r.git".into())],
+        ..Default::default()
+    }]);
+    mock.on_fetch(move |req| {
+        if req.url.ends_with("/pulls/7") {
+            json_ok(r#"{"head":{"sha":"abc"}}"#)
+        } else if req.url.ends_with("/pulls/7/files") {
+            json_ok("[]")
+        } else if req.url.contains("/pulls/7/comments") {
+            json_ok(comments_json)
+        } else if req.url.ends_with("/user") {
+            json_ok(r#"{"login":"me"}"#)
+        } else if req.url.contains("/merge_requests/7/discussions") {
+            json_ok(&discussions(&req.url))
+        } else {
+            json_ok("[]")
+        }
+    });
+    mock
+}
+
+/// One GitCode v4 discussions page: `fillers` synthetic system discussions
+/// plus the real comment discussions; GitCode pages at 100 items.
+fn discussions_page(
+    fillers: usize,
+    real: Vec<serde_json::Value>,
+    cursor: Option<(u64, u64)>,
+) -> String {
+    let mut data: Vec<serde_json::Value> = (0..fillers)
+        .map(|i| serde_json::json!({"id": 1000 + i, "notes": []}))
+        .collect();
+    data.extend(real);
+    let mut root = serde_json::json!({"data": data});
+    if let Some((end_id, end_system_id)) = cursor {
+        root["end_id"] = serde_json::json!(end_id);
+        root["end_system_id"] = serde_json::json!(end_system_id);
+    }
+    root.to_string()
+}
+
+/// A GitCode v4 discussion with human notes (parent + replies).
+fn discussion(disc_id: &str, notes: &[(u64, &str, &str)]) -> serde_json::Value {
+    serde_json::json!({
+        "id": disc_id,
+        "notes": notes.iter().map(|(id, author, body)| serde_json::json!({
+            "id": id, "system": false, "author": {"username": author}, "body": body
+        })).collect::<Vec<_>>()
+    })
+}
+
+const GITCODE_TWO_COMMENTS: &str = concat!(
+    r#"[{"id":11,"body":"parent a","comment_type":"diff_comment","discussion_id":"disc-a","#,
+    r#""diff_file":"src/a.rs","diff_position":{"start_new_line":3},"user":{"login":"alice"}},"#,
+    r#"{"id":21,"body":"parent b","comment_type":"diff_comment","discussion_id":"disc-b","#,
+    r#""diff_file":"src/b.rs","diff_position":{"start_new_line":5},"user":{"login":"carol"}}]"#
+);
+
+const GITCODE_THREE_COMMENTS: &str = concat!(
+    r#"[{"id":11,"body":"parent a","comment_type":"diff_comment","discussion_id":"disc-a","#,
+    r#""diff_file":"src/a.rs","diff_position":{"start_new_line":3},"user":{"login":"alice"}},"#,
+    r#"{"id":21,"body":"parent b","comment_type":"diff_comment","discussion_id":"disc-b","#,
+    r#""diff_file":"src/b.rs","diff_position":{"start_new_line":5},"user":{"login":"carol"}},"#,
+    r#"{"id":31,"body":"parent c","comment_type":"diff_comment","discussion_id":"disc-c","#,
+    r#""diff_file":"src/c.rs","diff_position":{"start_new_line":7},"user":{"login":"erin"}}]"#
+);
+
+#[test]
+fn gitcode_reload_fetches_replies_by_default_with_cursor_paging() {
+    // Page 1 holds 100 discussions; the second thread is only reachable via
+    // the end_id/end_system_id cursor (GitCode ignores `page`). The short
+    // second page ends paging even though comment 31's thread is absent.
+    let page1 = discussions_page(
+        99,
+        vec![serde_json::json!({
+            "id": "disc-a",
+            "notes": [
+                {"id": 11, "system": false, "author": {"username": "alice"}, "body": "parent a"},
+                {"id": 12, "system": true, "author": {"username": "bot"}, "body": "changed this line"},
+                {"id": 13, "system": false, "author": {"username": "bob"}, "body": "reply a"}
+            ]
+        })],
+        Some((1099, 1098)),
+    );
+    let page2 = discussions_page(
+        0,
+        vec![discussion("disc-b", &[(21, "carol", "parent b"), (22, "dave", "reply b")])],
+        Some((2000, 1999)),
+    );
+    let mock = gitcode_reload_mock(GITCODE_THREE_COMMENTS, move |url| {
+        if url.contains("end_id=1099&end_system_id=1098") {
+            page2.clone()
+        } else {
+            page1.clone()
+        }
+    });
+
+    let mut plugin = PrReviewLens::default();
+    let result = plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
+    assert!(result.contains("Loaded 3 review comments"), "{result}");
+    assert!(result.contains("+ 2 reply threads"), "{result}");
+
+    let saved: SavedState =
+        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
+    let comments: Vec<Comment> = serde_json::from_str(saved.comments.as_deref().unwrap()).unwrap();
+    let a = comments.iter().find(|c| c.comment_id == 11).unwrap();
+    assert_eq!(a.replies.len(), 1, "system notes are skipped, human replies kept: {:?}", a.replies);
+    assert_eq!((a.replies[0].author.as_str(), a.replies[0].body.as_str()), ("bob", "reply a"));
+    let b = comments.iter().find(|c| c.comment_id == 21).unwrap();
+    assert_eq!(b.replies.len(), 1, "the second page's thread must be found through the cursor");
+    assert_eq!(b.replies[0].body, "reply b");
+    let c = comments.iter().find(|c| c.comment_id == 31).unwrap();
+    assert!(c.replies.is_empty(), "a thread beyond the short page must not be fabricated");
+
+    let disc_urls: Vec<String> = mock
+        .requests()
+        .into_iter()
+        .map(|r| r.url)
+        .filter(|u| u.contains("/merge_requests/7/discussions"))
+        .collect();
+    assert_eq!(
+        disc_urls,
+        vec![
+            "https://api.gitcode.com/api/v4/projects/o%2Fr/merge_requests/7/discussions?per_page=100",
+            "https://api.gitcode.com/api/v4/projects/o%2Fr/merge_requests/7/discussions?per_page=100&end_id=1099&end_system_id=1098",
+        ],
+        "cursor paging must use the v4 encoded-project route and stop after the short page"
+    );
+}
+
+#[test]
+fn gitcode_replies_stops_when_all_parents_are_found() {
+    let page1 = discussions_page(
+        98,
+        vec![
+            discussion("disc-a", &[(11, "alice", "parent a"), (13, "bob", "reply a")]),
+            discussion("disc-b", &[(21, "carol", "parent b"), (22, "dave", "reply b")]),
+        ],
+        Some((1099, 1098)),
+    );
+    let mock = gitcode_reload_mock(GITCODE_TWO_COMMENTS, move |_| page1.clone());
+    let mut plugin = PrReviewLens::default();
+    let result = plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
+    assert!(result.contains("+ 2 reply threads"), "{result}");
+    let disc_urls: Vec<String> = mock
+        .requests()
+        .into_iter()
+        .map(|r| r.url)
+        .filter(|u| u.contains("/merge_requests/7/discussions"))
+        .collect();
+    assert_eq!(disc_urls.len(), 1, "once every parent is visited the cursor must not be followed: {disc_urls:?}");
+}
+
+#[test]
+fn gitcode_replies_stops_on_a_repeated_page() {
+    // A server that ignores the cursor returns the same 100-discussion page
+    // again. The repeated ids must stop paging instead of burning 10 requests.
+    let page1 = discussions_page(
+        99,
+        vec![discussion("disc-a", &[(11, "alice", "parent a"), (13, "bob", "reply a")])],
+        Some((1099, 1098)),
+    );
+    let page2 = discussions_page(
+        99,
+        vec![discussion("disc-a", &[(11, "alice", "parent a"), (13, "bob", "reply a")])],
+        Some((2000, 1999)),
+    );
+    let mock = gitcode_reload_mock(GITCODE_TWO_COMMENTS, move |url| {
+        if url.contains("end_id=1099&end_system_id=1098") {
+            page2.clone()
+        } else {
+            page1.clone()
+        }
+    });
+    let mut plugin = PrReviewLens::default();
+    let result = plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
+    assert!(result.contains("+ 1 reply threads"), "{result}");
+    let disc_urls: Vec<String> = mock
+        .requests()
+        .into_iter()
+        .map(|r| r.url)
+        .filter(|u| u.contains("/merge_requests/7/discussions"))
+        .collect();
+    assert_eq!(disc_urls.len(), 2, "the repeated page must stop paging: {disc_urls:?}");
+    let saved: SavedState =
+        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
+    let comments: Vec<Comment> = serde_json::from_str(saved.comments.as_deref().unwrap()).unwrap();
+    let b = comments.iter().find(|c| c.comment_id == 21).unwrap();
+    assert!(b.replies.is_empty(), "an unvisited thread must not be invented from a repeated page");
+}
+
+#[test]
+fn gitcode_replies_stops_when_a_full_page_has_no_cursor() {
+    // Bare-array responses carry no cursor; after a full page there is no way
+    // to request page 2, so the loop must stop instead of re-fetching page 1.
+    let mut items: Vec<serde_json::Value> = (0..99)
+        .map(|i| serde_json::json!({"id": 1000 + i, "notes": []}))
+        .collect();
+    items.push(discussion("disc-a", &[(11, "alice", "parent a"), (13, "bob", "reply a")]));
+    let bare = serde_json::Value::Array(items).to_string();
+    let mock = gitcode_reload_mock(GITCODE_TWO_COMMENTS, move |_| bare.clone());
+    let mut plugin = PrReviewLens::default();
+    let result = plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
+    assert!(result.contains("+ 1 reply threads"), "{result}");
+    let disc_urls: Vec<String> = mock
+        .requests()
+        .into_iter()
+        .map(|r| r.url)
+        .filter(|u| u.contains("/merge_requests/7/discussions"))
+        .collect();
+    assert_eq!(disc_urls.len(), 1, "a cursor-less page cannot be followed: {disc_urls:?}");
+}
+
+/// Saved GitCode state with one cached reply on comment 11, so reload tests
+/// can prove the cached thread is carried over or replaced correctly.
+fn seed_cached_reply_state() {
+    let cached = Comment {
+        path: "src/a.rs".into(),
+        line: 3,
+        author: "alice".into(),
+        body: "parent a".into(),
+        comment_id: 11,
+        discussion_id: "disc-a".into(),
+        replies: vec![Reply { author: "bob".into(), body: "cached reply".into(), note_id: 13 }],
+        ..Comment::default()
+    };
+    let saved = SavedState {
+        pr: Some(7),
+        branch: Some("pr-7".into()),
+        comments: serde_json::to_string(&[cached]).ok(),
+        source: Some(RemoteInfo { host: Host::GitCode, owner: "o".into(), repo: "r".into(), url_token: None }),
+        ..SavedState::default()
+    };
+    openidea_plugin::host::storage::set(&state_key(), &serde_json::to_string(&saved).unwrap()).unwrap();
+}
+
+#[test]
+fn gitcode_reload_respects_disabled_reply_refresh() {
+    let fresh = discussions_page(
+        0,
+        vec![discussion("disc-a", &[(11, "alice", "parent a"), (13, "bob", "fresh reply")])],
+        Some((1, 1)),
+    );
+    let mock = gitcode_reload_mock(GITCODE_TWO_COMMENTS, move |_| fresh.clone());
+    mock.set_setting("refreshRepliesOnReload", "false");
+    seed_cached_reply_state();
+
+    let mut plugin = PrReviewLens::default();
+    let result = plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
+    assert!(result.contains("replies cached"), "{result}");
+    assert!(
+        mock.requests().iter().all(|r| !r.url.contains("/discussions")),
+        "refreshRepliesOnReload=false must skip the v4 discussions fetch"
+    );
+    let saved: SavedState =
+        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
+    let cs: Vec<Comment> = serde_json::from_str(saved.comments.as_deref().unwrap()).unwrap();
+    let c = cs.iter().find(|c| c.comment_id == 11).unwrap();
+    assert_eq!(c.replies.len(), 1, "cached replies must survive a disabled-refresh reload");
+    assert_eq!(c.replies[0].body, "cached reply", "the skipped refresh must not fetch fresh replies");
+}
+
+#[test]
+fn gitcode_reload_keeps_cached_replies_when_reply_page_is_malformed() {
+    let mock = gitcode_reload_mock(GITCODE_TWO_COMMENTS, |_| r#"{"error_msg":"nope"}"#.to_owned());
+    seed_cached_reply_state();
+
+    let mut plugin = PrReviewLens::default();
+    let result = plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
+    assert!(result.contains("replies not refreshed"), "{result}");
+    assert!(
+        mock.notifications().iter().any(|n| n.body.contains("Reply refresh")),
+        "a malformed reply page must be reported: {:?}",
+        mock.notifications()
+    );
+    let saved: SavedState =
+        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
+    let cs: Vec<Comment> = serde_json::from_str(saved.comments.as_deref().unwrap()).unwrap();
+    let c = cs.iter().find(|c| c.comment_id == 11).unwrap();
+    assert_eq!(c.replies.len(), 1, "a failed reply refresh must keep the cached thread");
+    assert_eq!(c.replies[0].body, "cached reply");
+}
+
+/// Saved GitCode state with one reply-less comment plus a v4 discussions mock
+/// that answers with one human reply. Shared by the load-replies tests.
+fn load_replies_mock() -> MockHost {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    let comment = Comment {
+        path: "src/a.rs".into(),
+        line: 3,
+        author: "alice".into(),
+        body: "parent".into(),
+        comment_id: 42,
+        discussion_id: "disc-1".into(),
+        ..Comment::default()
+    };
+    let saved = SavedState {
+        pr: Some(7),
+        comments: serde_json::to_string(&[comment]).ok(),
+        source: Some(RemoteInfo { host: Host::GitCode, owner: "o".into(), repo: "r".into(), url_token: None }),
+        ..SavedState::default()
+    };
+    openidea_plugin::host::storage::set(&state_key(), &serde_json::to_string(&saved).unwrap()).unwrap();
+    mock.on_fetch(|req| {
+        if req.url.contains("/merge_requests/7/discussions") {
+            json_ok(concat!(
+                r#"{"end_id":43,"end_system_id":42,"data":[{"id":"disc-1","notes":["#,
+                r#"{"id":42,"system":false,"author":{"username":"alice"},"body":"parent"},"#,
+                r#"{"id":43,"system":false,"author":{"username":"bob"},"body":"the reply"}"#,
+                r#"]}]}"#
+            ))
+        } else if req.url.ends_with("/user") {
+            json_ok(r#"{"login":"alice"}"#)
+        } else {
+            json_ok("[]")
+        }
+    });
+    mock
+}
+
+#[test]
+fn load_replies_command_patches_open_detail_view() {
+    let mock = load_replies_mock();
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    // Open the detail frame first; the command must patch it in place.
+    plugin.handle("comments", ViewEvent::Message(r#"{"type":"open","text":"42"}"#.into()), &inv).unwrap();
+    let before = mock.view_messages().len();
+    let result = plugin.run_command("load-replies", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded replies for 1 comment(s)"), "{result}");
+
+    let disc_urls: Vec<String> = mock
+        .requests()
+        .iter()
+        .map(|r| r.url.clone())
+        .filter(|u| u.contains("/discussions"))
+        .collect();
+    assert_eq!(
+        disc_urls,
+        vec!["https://api.gitcode.com/api/v4/projects/o%2Fr/merge_requests/7/discussions?per_page=100"],
+        "load-replies must call the v4 encoded-project discussions route"
+    );
+
+    let msgs = mock.view_messages();
+    let patches: Vec<(&str, &str)> = msgs[before..].iter().map(|(v, m)| (v.as_str(), m.as_str())).collect();
+    assert!(patches.iter().all(|(v, _)| *v == "comments"), "{patches:?}");
+    assert!(
+        patches.iter().any(|(_, m)| m.contains("\"type\":\"detail\"") && m.contains("the reply")),
+        "the open detail frame must receive the loaded reply cards: {patches:?}"
+    );
+    assert!(
+        patches.iter().any(|(_, m)| m.contains("\"type\":\"list-comments\"") && m.contains("the reply")),
+        "the list patch must carry the updated reply payload: {patches:?}"
+    );
+    let saved: SavedState =
+        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
+    let cs: Vec<Comment> = serde_json::from_str(saved.comments.as_deref().unwrap()).unwrap();
+    assert_eq!(cs[0].replies.len(), 1);
+    assert_eq!((cs[0].replies[0].author.as_str(), cs[0].replies[0].body.as_str()), ("bob", "the reply"));
+}
+
+#[test]
+fn load_replies_command_patches_list_without_open_detail() {
+    let mock = load_replies_mock();
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    let result = plugin.run_command("load-replies", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded replies for 1 comment(s)"), "{result}");
+
+    let msgs = mock.view_messages();
+    assert!(
+        msgs.iter().any(|(v, m)| v == "comments"
+            && m.contains("\"type\":\"list-comments\"")
+            && m.contains("the reply")),
+        "a list-only invocation must still patch the list: {msgs:?}"
+    );
+    assert!(
+        !msgs.iter().any(|(_, m)| m.contains("\"type\":\"detail\"")),
+        "no detail patch when no detail is open: {msgs:?}"
+    );
+}
+
 #[test]
 fn detail_html_carries_patch_state() {
     let c = Comment {
@@ -561,6 +957,23 @@ fn groups_github_replies_under_their_parent() {
     assert_eq!(cs[0].replies.len(), 1);
     assert_eq!(cs[0].replies[0].author, "bob");
     assert_eq!(cs[0].replies[0].body, "fixed");
+}
+
+#[test]
+fn parses_gitcode_discussions_page_cursor() {
+    // Real GitCode v4 shape: `data` plus the end_id/end_system_id cursor used
+    // to request the next page (the `page` query parameter is ignored).
+    let page = r#"{"end_id":120,"end_system_id":119,"data":[{"id":"disc-a","notes":[]}]}"#;
+    let (discussions, cursor) = parse_gitcode_discussions_page(page).unwrap();
+    assert_eq!(discussions.len(), 1);
+    assert_eq!(cursor, Some((120, 119)));
+    // Some deployments return a bare array; no cursor means a single page.
+    let bare = r#"[{"id":"disc-a","notes":[]}]"#;
+    let (discussions, cursor) = parse_gitcode_discussions_page(bare).unwrap();
+    assert_eq!(discussions.len(), 1);
+    assert_eq!(cursor, None);
+    // An error payload is not a discussions page.
+    assert!(parse_gitcode_discussions_page(r#"{"error_msg":"nope"}"#).is_none());
 }
 
 #[test]

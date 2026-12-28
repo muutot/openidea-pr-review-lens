@@ -65,12 +65,12 @@ clone / checkout PR 分支 → `vcs-changed` 事件触发自动加载；或运�
 - 发布用与读取评论相同的 token 策略；GitHub PAT 需要该仓库的写权限（公开仓库也要 `public_repo` 及以上），匿名/只读 token 会被平台拒绝。
 - GitCode 的创建接口把 `position` 作为代码行号；目前按 PR head 的绝对新侧行号提交。
 
-命令：Reload / Clear / Set token / Set source repo / PR URL…、Load review replies (GitCode)、Show comments on this line、Add review comment on this line。设置：Show resolved comments（仅控制行尾标记；列表用面板自己的 Filter）、Max comments per file、Refresh replies on reload（GitCode，默认关；Reload 消息会提示 replies 是缓存，按需用 Load review replies 命令刷新）。
+命令：Reload / Clear / Set token / Set source repo / PR URL…、Load review replies (GitCode)、Show comments on this line、Add review comment on this line。设置：Show resolved comments（仅控制行尾标记；列表用面板自己的 Filter）、Max comments per file、Refresh replies on reload（GitCode，默认开：Reload 时从 v4 discussions 拉取评论回复并随评论缓存；关闭后 Reload 只保留缓存回复，可用 Load review replies 命令按需刷新，刷新后会就地 patch 已打开的列表/详情面板）。
 
 ## 限制（说实话）
 
 - **行号**：GitCode 用 `start_new_line`，GitHub 用 `line`。若 checkout 的是合并后代码而非 PR head，行号可能对不上——这是平台 review comment 的性质。
-- **评论分页**：评论列表最多拉取 20 页（每页 100 条）；GitCode 行评论优先用列表里的 `diff_file`/`diff_position`，缺失时才逐条 detail 请求。
+- **评论分页**：评论列表最多拉取 20 页（每页 100 条）；GitCode 行评论优先用列表里的 `diff_file`/`diff_position`，缺失时才逐条 detail 请求。GitCode 的评论回复来自 v4 `merge_requests/{n}/discussions`：该接口忽略 `page` 参数，插件用响应里的 `end_id`/`end_system_id` 游标翻页，最多 10 页（每页 100 个 discussion，含系统事件）；GitHub 的回复随 `/pulls/{n}/comments` 列表一起返回，跨页回复会按 `in_reply_to_id` 合并到父评论。
 - **PR 反查**：GitHub 的候选 head owner 最多探测 4 个，未命中时只回退扫描最近更新的 5 页（500 条）PR，因此一次反查最多 4 次 head 探测 + 5 页列表（9 个请求）；没有 PR 的分支自动重载失败后，同一分支上的 `vcs-changed` 事件不会反复重扫（手动 Reload 或切换分支会重试），匿名限流下建议配置 `gh` token。更老的 PR 请用 **Set source repo / PR URL…** 钉住 PR URL，或把分支命名成 `pr-<号>`。
 
 - **没在真 IDE 上对真实 PR 跑过端到端**：验证只到单测 + `openidea-plugin check`。需要你装了之后确认（真机验证会起应用，按你的规矩先问）。
@@ -91,8 +91,8 @@ clone / checkout PR 分支 → `vcs-changed` 事件触发自动加载；或运�
 ## 验证
 
 ```sh
-cargo test --manifest-path Cargo.toml    # 46 passed
+cargo test --manifest-path Cargo.toml    # 55 passed
 cargo build --target wasm32-wasip2 --release
 ```
 
-单测覆盖：分支解析、remote 解析（含 ssh:// 与 URL token）、源 URL/PR 链接解析、PR 反查（候选 head owner、编码 `head=` 探针、分页回退与跨响应 open 优先、取消/请求上限、空分支与错误提示、PR-less 分支自动重试抑制、GitCode 单请求兼容）、GitHub 评论解析、GitCode 评论解析（含对象型 diff_file）、Markdown hover、同行多评论合并、unified diff / GitCode patch 的改动行解析、PR head SHA 解析、两平台新建评论 payload、HTML 局部更新协议（无 iframe 重建、detail 数据注入与 JSON 转义）。
+单测覆盖：分支解析、remote 解析（含 ssh:// 与 URL token）、源 URL/PR 链接解析、PR 反查（候选 head owner、编码 `head=` 探针、分页回退与跨响应 open 优先、取消/请求上限、空分支与错误提示、PR-less 分支自动重试抑制、GitCode 单请求兼容）、GitHub 评论解析、GitCode 评论解析（含对象型 diff_file）、GitCode 回复拉取（默认开启、v4 discussions `end_id`/`end_system_id` 游标翻页、系统 note 过滤、`load-replies` 就地 patch 已打开详情/列表）、Markdown hover、同行多评论合并、unified diff / GitCode patch 的改动行解析、PR head SHA 解析、两平台新建评论 payload、HTML 局部更新协议（无 iframe 重建、detail 数据注入与 JSON 转义）。

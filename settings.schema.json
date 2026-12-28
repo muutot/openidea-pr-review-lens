@@ -33,8 +33,8 @@
     "refreshRepliesOnReload": {
       "type": "boolean",
       "title": "Refresh replies on reload",
-      "description": "Fetch GitCode v4 discussion replies on every Reload. Off by default because it can issue up to 10 serial requests; use the 'Load review replies' command to refresh on demand. Cached replies are preserved across reloads either way.",
-      "default": false
+      "description": "Fetch GitCode v4 discussion replies on every Reload so comment threads show their replies. On by default; turn off to skip the extra requests and use the 'Load review replies' command on demand. Cached replies are preserved across reloads either way.",
+      "default": true
     },
     "showVersion": {
       "type": "boolean",

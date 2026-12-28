@@ -617,6 +617,27 @@ pub fn parse_gitcode_comments(json: &str) -> Vec<Comment> {
         .collect()
 }
 
+/// Parse one page of GitCode's v4 `merge_requests/{n}/discussions` response.
+/// GitCode ignores the `page` query parameter on this endpoint; the next page
+/// is requested with the `(end_id, end_system_id)` cursor returned alongside
+/// `data`. Returns the discussions and that cursor, or `None` when the body is
+/// not a discussions payload.
+pub fn parse_gitcode_discussions_page(
+    json: &str,
+) -> Option<(Vec<serde_json::Value>, Option<(u64, u64)>)> {
+    let root: serde_json::Value = serde_json::from_str(json).ok()?;
+    let discussions = root
+        .get("data")
+        .and_then(|d| d.as_array())
+        .cloned()
+        .or_else(|| root.as_array().cloned())?;
+    let num = |v: Option<&serde_json::Value>| {
+        v.and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+    };
+    let cursor = num(root.get("end_id")).zip(num(root.get("end_system_id")));
+    Some((discussions, cursor))
+}
+
 impl Comment {
     pub(crate) fn from_gitcode_detail(mut self, detail: &str, owner: &str, repo: &str, pr: u32) -> Option<Self> {
         let d: GcDetail = serde_json::from_str(detail).ok()?;

@@ -218,6 +218,8 @@ impl PrReviewLens {
     /// v4 `merge_requests/{n}/discussions` returns each discussion's full
     /// `notes` array. Map the main comment's id to its remaining notes.
     /// Note: the host is `api.gitcode.com/api/v4` (NOT `gitcode.com/api/v4`).
+    /// GitCode ignores `page` on this endpoint — pages are walked with the
+    /// `(end_id, end_system_id)` cursor returned in the response body.
     fn gitcode_replies(
         &self,
         info: &RemoteInfo,
@@ -242,6 +244,8 @@ impl PrReviewLens {
         if did_to_id.is_empty() {
             return (out, visited, None);
         }
+        let mut seen_discussions: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut cursor: Option<(u64, u64)> = None;
         for page in 1..=10 {
             if task.as_ref().is_some_and(|t| t.is_cancelled()) {
                 last_error = Some("cancelled".into());
@@ -250,10 +254,13 @@ impl PrReviewLens {
             if let Some(t) = &task {
                 t.report(page, None, None);
             }
-            let url = format!(
-                "https://api.gitcode.com/api/v4/projects/{}%2F{}/merge_requests/{}/discussions?per_page=100&page={}",
-                info.owner, info.repo, pr, page
+            let mut url = format!(
+                "https://api.gitcode.com/api/v4/projects/{}%2F{}/merge_requests/{}/discussions?per_page=100",
+                info.owner, info.repo, pr
             );
+            if let Some((end_id, end_system_id)) = cursor {
+                url.push_str(&format!("&end_id={end_id}&end_system_id={end_system_id}"));
+            }
             let raw = match api_get(&url, info.url_token.as_deref(), info) {
                 Ok(r) => r,
                 Err(e) => {
@@ -261,14 +268,25 @@ impl PrReviewLens {
                     break;
                 }
             };
-            // v4 wraps the list in {"data": [...], "end_id": ...}.
-            let parsed: Option<Vec<serde_json::Value>> = serde_json::from_str::<serde_json::Value>(&raw)
-                .ok()
-                .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned())
-                .or_else(|| serde_json::from_str(&raw).ok());
-            let Some(discussions) = parsed else { break };
+            // v4 wraps the list in {"data": [...], "end_id": ..., "end_system_id": ...};
+            // accept a bare array too.
+            let Some((discussions, next)) = parse_gitcode_discussions_page(&raw) else {
+                last_error = Some(format!(
+                    "page {page}: unexpected response: {}",
+                    raw.chars().take(120).collect::<String>()
+                ));
+                break;
+            };
             let count = discussions.len();
+            if count == 0 {
+                break;
+            }
+            let mut fresh = 0usize;
             for disc in discussions {
+                let did = disc.get("id").map(serde_json::Value::to_string).unwrap_or_default();
+                if !did.is_empty() && seen_discussions.insert(did) {
+                    fresh += 1;
+                }
                 // Each v4 discussion has `notes`: [main comment, replies...].
                 // The first note whose id matches a main comment is the parent;
                 // the rest are replies to that thread.
@@ -307,8 +325,14 @@ impl PrReviewLens {
                     out.insert(parent, replies);
                 }
             }
-            if visited.len() == did_to_id.len() || count < 100 {
+            // A repeated page (an ignored cursor) must not burn the remaining
+            // requests. A short page is the last one.
+            if fresh == 0 || visited.len() == did_to_id.len() || count < 100 {
                 break;
+            }
+            match next {
+                Some(c) if Some(c) != cursor => cursor = Some(c),
+                _ => break,
             }
         }
         (out, visited, last_error)
@@ -592,14 +616,15 @@ impl PrReviewLens {
                 }
             }
         }
-        // Auto-refresh thread replies on reload is opt-in: the v4 discussions
-        // endpoint paginates serially (up to 10 requests) and competes with the
-        // detail lookups for the 60s task budget. By default we keep the
-        // replies carried over from the previous state; the explicit
-        // `load-replies` command refreshes them on demand.
+        // Refresh GitCode thread replies from the v4 discussions endpoint on
+        // every Reload so the detail view shows the full thread like GitHub
+        // does. On by default; `refreshRepliesOnReload=false` opts out (the
+        // `load-replies` command still refreshes on demand). A failed refresh
+        // keeps the replies carried over from the previous state.
         let mut reloaded_replies = 0usize;
         let mut stale_reply_notice = false;
-        if info.host == Host::GitCode && bool_setting("refreshRepliesOnReload", false) {
+        let mut reply_error: Option<String> = None;
+        if info.host == Host::GitCode && bool_setting("refreshRepliesOnReload", true) {
             let (fresh, visited, rerr) = self.gitcode_replies(&info, pr, &comments, false);
             for c in &mut comments {
                 if visited.contains(&c.comment_id) {
@@ -615,6 +640,7 @@ impl PrReviewLens {
                     "PR Review Lens",
                     &format!("Reply refresh: {e}"),
                 );
+                reply_error = Some(e);
             }
         }
         // General comments need a web link too (the detail view's "open in
@@ -676,7 +702,7 @@ impl PrReviewLens {
         let count = per_file.values().map(Vec::len).sum::<usize>();
         let reply_note =
             if reloaded_replies > 0 { format!(" + {reloaded_replies} reply threads") } else { String::new() };
-        if info.host == Host::GitCode && !bool_setting("refreshRepliesOnReload", false) {
+        if info.host == Host::GitCode && !bool_setting("refreshRepliesOnReload", true) {
             stale_reply_notice = true;
         }
         let mut warnings = Vec::new();
@@ -688,6 +714,9 @@ impl PrReviewLens {
                 "{endpoint_failures} endpoint(s) failed; some comments may be missing{}",
                 first_failure.as_ref().map(|e| format!(" ({e})")).unwrap_or_default()
             ));
+        }
+        if let Some(e) = reply_error {
+            warnings.push(format!("replies not refreshed: {e}"));
         }
         if stale_reply_notice {
             warnings.push("replies cached — run Load review replies to refresh".into());
