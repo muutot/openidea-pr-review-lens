@@ -56,11 +56,17 @@ impl IgnoreFilters {
     }
 
     pub fn ignores_author(&self, author: &str) -> bool {
+        if self.authors.is_empty() {
+            return false;
+        }
         let a = author.trim().to_ascii_lowercase();
         self.authors.iter().any(|n| n == &a)
     }
 
     pub fn ignores_body(&self, body: &str) -> bool {
+        if self.phrases.is_empty() {
+            return false;
+        }
         let b = body.trim().to_ascii_lowercase();
         self.phrases.iter().any(|p| p == &b)
     }

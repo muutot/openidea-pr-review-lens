@@ -235,8 +235,8 @@ pub struct Comment {
     pub discussion_id: String,
     #[serde(default)]
     pub comment_id: u64,
-    /// Replies in the same review thread (GitHub only; GitCode hides them behind
-    /// a browser-only API).
+    /// Replies in the same review thread (GitHub lists them in the comments
+    /// response; GitCode's are filled from v4 discussions).
     #[serde(default)]
     pub replies: Vec<Reply>,
     /// ISO creation timestamp, used by the "Time" sort.
@@ -310,8 +310,14 @@ pub fn parse_comments(json: &str) -> Vec<Comment> {
         Ok(v) => v,
         Err(_) => return Vec::new(),
     };
-    // GitHub lists replies in the same response with `in_reply_to_id` set;
-    // group them under their parent so the detail view shows the whole thread.
+    group_gh_comments(items)
+}
+
+/// Turn GitHub review-comment items (all pages merged) into standalone
+/// comments with their replies attached. GitHub lists replies in the same
+/// response with `in_reply_to_id` set; group them under their parent so the
+/// detail view shows the whole thread. A reply is never a standalone row.
+fn group_gh_comments(items: Vec<GhComment>) -> Vec<Comment> {
     let mut replies_by_parent: std::collections::HashMap<u64, Vec<Reply>> = std::collections::HashMap::new();
     for c in items.iter().filter(|c| c.in_reply_to_id.is_some()) {
         let parent = c.in_reply_to_id.unwrap();
@@ -349,19 +355,18 @@ pub fn parse_comments(json: &str) -> Vec<Comment> {
 }
 
 /// Parse all pages of GitHub review comments at once so replies can be matched
-/// to parents that appeared on an earlier page.
+/// to parents that appeared on an earlier page. Each page is parsed as its own
+/// JSON array: an empty or malformed page contributes zero items. (Splicing the
+/// raw page text used to turn a trailing empty page into `[{...},]`, an invalid
+/// document that silently dropped every inline comment.)
 pub fn parse_comments_pages(pages: &[String]) -> Vec<Comment> {
-    let mut merged = String::from("[");
-    for (i, page) in pages.iter().enumerate() {
-        if i > 0 {
-            merged.push(',');
+    let mut items: Vec<GhComment> = Vec::new();
+    for page in pages {
+        if let Ok(mut page_items) = serde_json::from_str::<Vec<GhComment>>(page) {
+            items.append(&mut page_items);
         }
-        let trimmed = page.trim();
-        let inner = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(trimmed);
-        merged.push_str(inner);
     }
-    merged.push(']');
-    parse_comments(&merged)
+    group_gh_comments(items)
 }
 
 /// Parse ordinary PR conversation comments (`GET /issues/{n}/comments`).

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use crate::model::Host;
 
@@ -19,49 +19,105 @@ pub struct ChangedFile {
 }
 
 /// Collect added lines from a unified diff, keyed by the new-side path.
+///
+/// File headers are recognised only outside a hunk: inside a hunk a line
+/// starting with `+++ ` is an added line whose content starts with `++ `
+/// (and `--- ` is a removed line), so the hunk line counts decide when the
+/// hunk ends. Quoted paths (`+++ "b/name with spaces.txt"`) are unquoted
+/// before the `b/` prefix is stripped.
 pub fn parse_unified_diff(diff: &str) -> BTreeMap<String, Vec<u32>> {
     let mut files: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-    let mut seen: HashSet<(String, u32)> = HashSet::new();
     let mut path: Option<String> = None;
+    let mut old_left = 0u32;
+    let mut new_left = 0u32;
     let mut new_line: Option<u32> = None;
     for raw in diff.lines() {
         let line = raw.trim_end_matches('\r');
-        if let Some(rest) = line.strip_prefix("+++ ") {
-            let name = rest.split('\t').next().unwrap_or(rest).trim();
-            let name = name.strip_prefix("b/").unwrap_or(name);
-            path = (name != "/dev/null").then(|| name.trim_matches('"').to_owned());
+        if line.starts_with("diff --git ") {
+            // Unambiguous file boundary: hunk content never starts this way.
+            path = None;
+            old_left = 0;
+            new_left = 0;
             new_line = None;
             continue;
         }
-        if line.starts_with("@@") {
-            if let Some(hunk) = line.split("@@").nth(1) {
-                let parts: Vec<&str> = hunk.trim().split_whitespace().collect();
-                new_line = parts
-                    .get(1)
-                    .and_then(|s| s.strip_prefix('+'))
-                    .and_then(|s| s.split(',').next())
-                    .and_then(|s| s.parse::<u32>().ok());
-            }
+        if let Some(hunk) = line.strip_prefix("@@") {
+            let (old, new, start) = parse_hunk_header(hunk);
+            old_left = old;
+            new_left = new;
+            new_line = start;
             continue;
         }
-        if !line.starts_with([' ', '+', '-']) || new_line.is_none() {
-            continue;
-        }
-        let Some(n) = new_line.as_mut() else { continue };
-        match line.as_bytes().first() {
-            Some(b'+') => {
-                if let Some(p) = &path {
-                    if seen.insert((p.clone(), *n)) {
-                        files.entry(p.clone()).or_default().push(*n);
+        if old_left > 0 || new_left > 0 {
+            match line.as_bytes().first() {
+                Some(b'+') => {
+                    if let (Some(p), Some(n)) = (&path, new_line) {
+                        files.entry(p.clone()).or_default().push(n);
                     }
+                    new_line = new_line.map(|n| n + 1);
+                    new_left = new_left.saturating_sub(1);
                 }
-                *n += 1;
+                Some(b'-') => old_left = old_left.saturating_sub(1),
+                Some(b'\\') => {} // "\ No newline at end of file"
+                _ => {
+                    // Context line (` ` prefix), or an empty line whose
+                    // trailing space was stripped by a tool.
+                    new_line = new_line.map(|n| n + 1);
+                    old_left = old_left.saturating_sub(1);
+                    new_left = new_left.saturating_sub(1);
+                }
             }
-            Some(b'-') => {}
-            _ => *n += 1,
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            path = diff_path(rest);
+            new_line = None;
         }
     }
+    for lines in files.values_mut() {
+        lines.sort_unstable();
+        lines.dedup();
+    }
     files
+}
+
+/// Parse `@@ -old_start[,old_count] +new_start[,new_count] @@ ...` into the
+/// remaining old/new line counts and the first new-side line number.
+fn parse_hunk_header(hunk: &str) -> (u32, u32, Option<u32>) {
+    let mut old = 0u32;
+    let mut new = 0u32;
+    let mut start = None;
+    for part in hunk.split_whitespace() {
+        if part.starts_with("@@") {
+            break;
+        }
+        if let Some(range) = part.strip_prefix('-') {
+            old = range_count(range);
+        } else if let Some(range) = part.strip_prefix('+') {
+            let mut it = range.split(',');
+            start = it.next().and_then(|v| v.parse::<u32>().ok());
+            new = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if start.is_some() { 1 } else { 0 });
+        }
+    }
+    (old, new, start)
+}
+
+fn range_count(range: &str) -> u32 {
+    let mut it = range.split(',');
+    let start = it.next().and_then(|v| v.parse::<u32>().ok());
+    it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if start.is_some() { 1 } else { 0 })
+}
+
+fn diff_path(rest: &str) -> Option<String> {
+    let name = rest.split('\t').next().unwrap_or(rest).trim();
+    if name == "/dev/null" {
+        return None;
+    }
+    // Git quotes paths with spaces/special characters: `+++ "b/foo bar.txt"`.
+    // Unquote first so the `b/` prefix is still stripped.
+    let name = name.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(name);
+    let name = name.strip_prefix("b/").unwrap_or(name);
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// GitCode's PR files endpoint returns per-file `patch` objects with `diff`

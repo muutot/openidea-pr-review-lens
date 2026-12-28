@@ -946,6 +946,51 @@ fn groups_github_replies_across_pages() {
 }
 
 #[test]
+fn github_pages_with_trailing_empty_page_keep_all_comments() {
+    // A PR with exactly 100 inline comments fetches a trailing empty page.
+    // Splicing raw page text produced `[{...},]`, an invalid document that
+    // silently dropped every inline comment.
+    let page1 = r#"[{"id":1,"path":"src/a.rs","line":12,"user":{"login":"alice"},"body":"review"}]"#;
+    let cs = parse_comments_pages(&[page1.to_owned(), "[]".to_owned()]);
+    assert_eq!(cs.len(), 1, "trailing empty page must not drop the comments");
+    assert_eq!(cs[0].comment_id, 1);
+    // A malformed page contributes nothing instead of corrupting the merge.
+    let cs = parse_comments_pages(&[page1.to_owned(), "not json".to_owned()]);
+    assert_eq!(cs.len(), 1, "malformed page must not drop the valid pages");
+}
+
+#[test]
+fn parses_unified_diff_content_lines_that_look_like_headers() {
+    // Inside a hunk `+++ ...` is an added line whose content starts with
+    // "++ ", not a file header. Only the hunk line counts end the hunk.
+    let diff = concat!(
+        "diff --git a/src/a.rs b/src/a.rs\n",
+        "--- a/src/a.rs\n",
+        "+++ b/src/a.rs\n",
+        "@@ -1,2 +1,3 @@\n",
+        " keep\n",
+        "+++ not a header\n",
+        "+after\n",
+    );
+    let files = parse_unified_diff(diff);
+    assert_eq!(files.get("src/a.rs"), Some(&vec![2, 3]));
+}
+
+#[test]
+fn parses_unified_diff_quoted_paths() {
+    let diff = concat!(
+        "diff --git \"a/dir/my file.txt\" \"b/dir/my file.txt\"\n",
+        "--- \"a/dir/my file.txt\"\n",
+        "+++ \"b/dir/my file.txt\"\n",
+        "@@ -1 +1 @@\n",
+        "-old\n",
+        "+new\n",
+    );
+    let files = parse_unified_diff(diff);
+    assert_eq!(files.get("dir/my file.txt"), Some(&vec![1]));
+}
+
+#[test]
 fn groups_github_replies_under_their_parent() {
     let json = r#"[
       {"id":1,"path":"src/a.rs","line":12,"user":{"login":"alice"},"body":"review","html_url":"u1"},
