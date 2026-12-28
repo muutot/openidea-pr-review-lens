@@ -2,7 +2,9 @@ use openidea_plugin::{MarkdownDecoration, Position, Range};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-use crate::api;
+/// Keychain secret names holding each host's API token.
+pub const TOKEN_GH: &str = "gh";
+pub const TOKEN_GITCODE: &str = "gitcode";
 
 /// Which hosting platform the git remote points at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -18,6 +20,15 @@ impl Host {
             Host::GitCode => "https://api.gitcode.com/api/v5",
         }
     }
+    pub(crate) fn gitcode_v4_base(self) -> &'static str {
+        "https://api.gitcode.com/api/v4"
+    }
+    pub(crate) fn web_base(self) -> &'static str {
+        match self {
+            Host::GitHub => "https://github.com",
+            Host::GitCode => "https://gitcode.com",
+        }
+    }
     pub(crate) fn label(self) -> &'static str {
         match self {
             Host::GitHub => "GitHub",
@@ -26,8 +37,8 @@ impl Host {
     }
     pub(crate) fn secret(self) -> &'static str {
         match self {
-            Host::GitHub => api::TOKEN_GH,
-            Host::GitCode => api::TOKEN_GITCODE,
+            Host::GitHub => TOKEN_GH,
+            Host::GitCode => TOKEN_GITCODE,
         }
     }
 }
@@ -40,6 +51,29 @@ pub struct RemoteInfo {
     pub owner: String,
     pub repo: String,
     pub url_token: Option<String>,
+}
+
+impl RemoteInfo {
+    /// Base URL of this repository's API endpoints on the host.
+    pub(crate) fn api_repo(&self) -> String {
+        format!("{}/repos/{}/{}", self.host.api_base(), self.owner, self.repo)
+    }
+    /// Web page of the PR on the host.
+    pub(crate) fn web_pr_url(&self, pr: u32) -> String {
+        format!("{}/{}/{}/pull/{pr}", self.host.web_base(), self.owner, self.repo)
+    }
+    /// Web page listing the PR's conversation comments.
+    pub(crate) fn web_pr_discuss_url(&self, pr: u32) -> String {
+        match self.host {
+            Host::GitHub => self.web_pr_url(pr),
+            Host::GitCode => format!("{}/discuss", self.web_pr_url(pr)),
+        }
+    }
+    /// Permalink of one GitCode discussion thread (GitCode has no per-comment
+    /// URL; the browser anchors each thread as `#discussion_<id>`).
+    pub(crate) fn gitcode_discussion_url(&self, pr: u32, discussion_id: &str) -> String {
+        format!("{}/{}/{}/pull/{pr}/diffs#discussion_{discussion_id}", self.host.web_base(), self.owner, self.repo)
+    }
 }
 
 /// Raw parts of a parsed git remote URL.
@@ -190,10 +224,10 @@ pub fn head_owner_candidates(
             push(&mut out, &owner);
         }
     }
-    if let Some((_, url)) = remotes.iter().find(|(name, _)| name == "origin") {
-        if let Some(owner) = remote_owner(url, info.host) {
-            push(&mut out, &owner);
-        }
+    if let Some((_, url)) = remotes.iter().find(|(name, _)| name == "origin")
+        && let Some(owner) = remote_owner(url, info.host)
+    {
+        push(&mut out, &owner);
     }
     push(&mut out, &info.owner);
     for (_, url) in remotes {
@@ -248,7 +282,8 @@ pub struct Comment {
     pub is_general: bool,
 }
 
-/// Extract a PR number from a branch name. Several common conventions.
+/// Extract a PR number from a branch name (`pull/123`, `pr/123`, `pr-123`,
+/// `pr_123`; also the `refs/pull/123/head` form after stripping `refs/`).
 pub fn pr_from_branch(branch: &str) -> Option<u32> {
     let b = branch.trim().trim_start_matches("refs/");
     let candidates = [
@@ -257,19 +292,10 @@ pub fn pr_from_branch(branch: &str) -> Option<u32> {
     ];
     for c in candidates.into_iter().flatten() {
         let digits: String = c.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-        if let Ok(n) = digits.parse::<u32>() {
-            if n > 0 {
-                return Some(n);
-            }
-        }
-    }
-    // refs/pull/123/head
-    if let Some(rest) = b.strip_prefix("pull/") {
-        let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-        if let Ok(n) = digits.parse::<u32>() {
-            if n > 0 {
-                return Some(n);
-            }
+        if let Ok(n) = digits.parse::<u32>()
+            && n > 0
+        {
+            return Some(n);
         }
     }
     None
@@ -437,67 +463,6 @@ pub fn parse_reviews(json: &str) -> Vec<Comment> {
         .collect()
 }
 
-/// Parse ordinary (non-inline) comments from GitCode's v4 discussions API.
-/// The response is `{data: [{notes: [...]}]}`; a note is a normal PR comment
-/// when it has no `position` and is not a `system` note. Line-level notes have
-/// a `position` and are already fetched from the v5 pulls/comments endpoint.
-pub fn parse_general_comments_gitcode(json: &str) -> Vec<Comment> {
-    let root: serde_json::Value = match serde_json::from_str(json) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let discussions = match root.get("data").and_then(|d| d.as_array()) {
-        Some(d) => d,
-        None => return Vec::new(),
-    };
-    let mut out = Vec::new();
-    for disc in discussions {
-        let notes = match disc.get("notes").and_then(|n| n.as_array()) {
-            Some(n) => n,
-            None => continue,
-        };
-        for n in notes {
-            // Skip system notes and line-level (diff) notes (already fetched
-            // from v5). Replies without a diff position are ordinary thread
-            // replies; keep them so human replies in a discussion are visible.
-            if n.get("system").and_then(|s| s.as_bool()).unwrap_or(false) {
-                continue;
-            }
-            if n.get("position").is_some() {
-                continue;
-            }
-            let id = n.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-            if id == 0 {
-                continue;
-            }
-            let author = n
-                .get("author")
-                .and_then(|a| a.get("username"))
-                .and_then(|s| s.as_str())
-                .unwrap_or("unknown")
-                .to_owned();
-            let body = n.get("body").and_then(|s| s.as_str()).unwrap_or("").to_owned();
-            let created_at = n.get("created_at").and_then(|s| s.as_str()).unwrap_or("").to_owned();
-            let discussion_id = disc.get("id").and_then(|s| s.as_str()).unwrap_or("").to_owned();
-            out.push(Comment {
-                path: String::new(),
-                line: 0,
-                author,
-                body,
-                html_url: String::new(),
-                outdated: false,
-                resolved: false,
-                discussion_id,
-                comment_id: id,
-                replies: Vec::new(),
-                created_at,
-                is_general: true,
-            });
-        }
-    }
-    out
-}
-
 /// GitCode's `diff_file` is documented as a string but some responses wrap it
 /// in an object (`{"path": ...}`); accept both.
 fn diff_file<'de, D>(d: D) -> Result<Option<String>, D::Error>
@@ -578,9 +543,9 @@ struct GcUser {
 
 /// Parse the GitCode `GET /pulls/{n}/comments` list. `diff_comment` items are
 /// line comments. Where the list carries `diff_file`/`diff_position`, path and
-/// line are filled immediately so `load` can skip the per-comment detail
-/// request; otherwise `html_url` carries an `id:` marker for the detail
-/// fallback. `pr_comment` items are ordinary PR discussion notes, kept as
+/// line are filled immediately; otherwise `path` stays empty and
+/// `api::enrich_gitcode_comments` resolves it from the per-comment detail
+/// endpoint. `pr_comment` items are ordinary PR discussion notes, kept as
 /// general comments.
 pub fn parse_gitcode_comments(json: &str) -> Vec<Comment> {
     let items: Vec<GcComment> = match serde_json::from_str(json) {
@@ -593,7 +558,6 @@ pub fn parse_gitcode_comments(json: &str) -> Vec<Comment> {
             let is_line = c.comment_type == "diff_comment";
             // Some deployments include diff_file/diff_position in the list;
             // prefer them over an N+1 detail lookup when available.
-            let mut needs_detail = is_line;
             let mut path = String::new();
             let mut line = 0u32;
             if is_line
@@ -602,14 +566,13 @@ pub fn parse_gitcode_comments(json: &str) -> Vec<Comment> {
             {
                 path = p.clone();
                 line = l;
-                needs_detail = false;
             }
             Comment {
                 path,
                 line,
                 author: if c.user.login.is_empty() { "unknown".into() } else { c.user.login },
                 body: c.body,
-                html_url: if needs_detail { format!("id:{}", c.id) } else { String::new() },
+                html_url: String::new(),
                 outdated: c.is_outdated,
                 resolved: c.resolved,
                 discussion_id: c.discussion_id,
@@ -622,55 +585,138 @@ pub fn parse_gitcode_comments(json: &str) -> Vec<Comment> {
         .collect()
 }
 
+/// One non-system note of a GitCode v4 discussion.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GcNote {
+    pub id: u64,
+    pub author: String,
+    pub body: String,
+}
+
+/// One GitCode v4 discussion with its non-system notes in order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GcDiscussion {
+    pub id: String,
+    pub notes: Vec<GcNote>,
+}
+
+fn string_or_num<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGcDiscussion {
+    #[serde(default, deserialize_with = "string_or_num")]
+    id: String,
+    #[serde(default)]
+    notes: Vec<RawGcNote>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGcNote {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    system: bool,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    author: RawGcAuthor,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawGcAuthor {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    name: String,
+}
+
+fn convert_discussions(raw: Vec<RawGcDiscussion>) -> Vec<GcDiscussion> {
+    raw.into_iter()
+        .map(|d| GcDiscussion {
+            id: d.id,
+            notes: d
+                .notes
+                .into_iter()
+                .filter(|n| !n.system)
+                .filter_map(|n| {
+                    let id = n.id?;
+                    let author = if !n.author.username.is_empty() {
+                        n.author.username
+                    } else if !n.author.name.is_empty() {
+                        n.author.name
+                    } else {
+                        "unknown".to_owned()
+                    };
+                    Some(GcNote { id, author, body: n.body })
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// One parsed GitCode v4 discussions page: the discussions plus the
+/// `(end_id, end_system_id)` cursor for the next page.
+pub type GcDiscussionsPage = (Vec<GcDiscussion>, Option<(u64, u64)>);
+
 /// Parse one page of GitCode's v4 `merge_requests/{n}/discussions` response.
 /// GitCode ignores the `page` query parameter on this endpoint; the next page
 /// is requested with the `(end_id, end_system_id)` cursor returned alongside
-/// `data`. Returns the discussions and that cursor, or `None` when the body is
-/// not a discussions payload.
-pub fn parse_gitcode_discussions_page(
-    json: &str,
-) -> Option<(Vec<serde_json::Value>, Option<(u64, u64)>)> {
+/// `data`. Accepts `{data: [...]}` or a bare array. Returns the discussions
+/// and that cursor, or `None` when the body is not a discussions payload.
+pub fn parse_gitcode_discussions_page(json: &str) -> Option<GcDiscussionsPage> {
     let root: serde_json::Value = serde_json::from_str(json).ok()?;
-    let discussions = root
-        .get("data")
-        .and_then(|d| d.as_array())
-        .cloned()
-        .or_else(|| root.as_array().cloned())?;
+    if root.is_array() {
+        let raw: Vec<RawGcDiscussion> = serde_json::from_value(root).ok()?;
+        return Some((convert_discussions(raw), None));
+    }
+    #[derive(Deserialize)]
+    struct Envelope {
+        data: Vec<RawGcDiscussion>,
+        #[serde(default)]
+        end_id: Option<serde_json::Value>,
+        #[serde(default)]
+        end_system_id: Option<serde_json::Value>,
+    }
+    let env: Envelope = serde_json::from_value(root).ok()?;
     let num = |v: Option<&serde_json::Value>| {
         v.and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
     };
-    let cursor = num(root.get("end_id")).zip(num(root.get("end_system_id")));
-    Some((discussions, cursor))
+    let cursor = num(env.end_id.as_ref()).zip(num(env.end_system_id.as_ref()));
+    Some((convert_discussions(env.data), cursor))
 }
 
 impl Comment {
-    pub(crate) fn from_gitcode_detail(mut self, detail: &str, owner: &str, repo: &str, pr: u32) -> Option<Self> {
-        let d: GcDetail = serde_json::from_str(detail).ok()?;
+    /// Apply a GitCode single-comment detail response (`GET /pulls/comments/{id}`)
+    /// to this comment. Returns true when the detail carried a diff position
+    /// (path + line); author/outdated/created_at are refreshed when present.
+    pub(crate) fn apply_gitcode_detail(&mut self, detail: &str) -> bool {
+        let Ok(d) = serde_json::from_str::<GcDetail>(detail) else { return false };
         if !d.user.login.is_empty() {
             self.author = d.user.login;
         }
-        let p = d.position?;
-        self.path = p.new_path.or(p.old_path)?;
-        self.line = p.new_line?;
         // `outdated` means "line moved by a later commit" — independent of the
         // thread's resolved state (which came from the list endpoint).
         self.outdated = d.is_outdated;
         if !d.created_at.is_empty() {
             self.created_at = d.created_at;
         }
-        // GitCode's API cannot enumerate replies (browser-only web-api), so give
-        // the user a link to the discussion page where the full thread lives.
-        if self.html_url.starts_with("id:") {
-            self.html_url =
-                format!("https://gitcode.com/{owner}/{repo}/pull/{pr}/diffs#discussion_{}", self.discussion_id);
-        }
-        Some(self)
+        let Some(p) = d.position else { return false };
+        let Some(path) = p.new_path.or(p.old_path) else { return false };
+        let Some(line) = p.new_line else { return false };
+        self.path = path;
+        self.line = line;
+        true
     }
-}
-
-/// Extract a comment id from the marker used by `parse_gitcode_comments`.
-pub fn gitcode_comment_id(c: &Comment) -> Option<u64> {
-    c.html_url.strip_prefix("id:")?.parse().ok()
 }
 
 /// Compare a review-comment path (repo-relative) with the editor's document
@@ -708,15 +754,14 @@ pub fn hover(c: &Comment) -> String {
 }
 
 /// Build one Markdown decoration per comment line (0-based lines).
-pub fn decorations(comments: &[Comment], path: &str, max: usize) -> Vec<MarkdownDecoration> {
+pub fn decorations<'a, I>(comments: I, path: &str, max: usize) -> Vec<MarkdownDecoration>
+where
+    I: IntoIterator<Item = &'a Comment>,
+{
     let mut by_line: BTreeMap<u32, Vec<&Comment>> = BTreeMap::new();
-    let mut count = 0usize;
-    for c in comments.iter().filter(|c| same_file(&c.path, path)) {
-        if max > 0 && count >= max {
-            break;
-        }
+    let take = if max == 0 { usize::MAX } else { max };
+    for c in comments.into_iter().filter(|c| same_file(&c.path, path)).take(take) {
         by_line.entry(c.line.saturating_sub(1)).or_default().push(c);
-        count += 1;
     }
     by_line
         .into_iter()

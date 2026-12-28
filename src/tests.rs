@@ -2,31 +2,101 @@ use crate::*;
 use openidea_plugin::mock::MockHost;
 use openidea_plugin::language_features::LanguageFeatures;
 use openidea_plugin::providers::Document;
-use openidea_plugin::views::{ViewEvent, Views};
+use openidea_plugin::views::{Body, ViewEvent, Views};
 use openidea_plugin::{Plugin, Position, Range};
 
+/// Typed frame message as a view event.
+fn msg(m: ViewMessage) -> ViewEvent {
+    ViewEvent::Message(serde_json::to_string(&m).unwrap())
+}
 
+/// Persisted state helpers: each `Store::open()` reads the current storage.
+fn seed_meta(meta: Meta) {
+    Store::open().set_meta(meta);
+}
+fn seed_comments(comments: Vec<Comment>) {
+    Store::open().set_comments(comments);
+}
+fn stored_meta() -> Meta {
+    Store::open().meta().clone()
+}
+fn stored_comments() -> Vec<Comment> {
+    Store::open().comments().to_vec()
+}
+fn gitcode_source() -> RemoteInfo {
+    RemoteInfo { host: Host::GitCode, owner: "o".into(), repo: "r".into(), url_token: None }
+}
+fn github_source() -> RemoteInfo {
+    RemoteInfo { host: Host::GitHub, owner: "o".into(), repo: "r".into(), url_token: None }
+}
+/// Parse the `window.__VIEW__` snapshot embedded in a rendered view.
+fn snapshot_of(view: &openidea_plugin::views::View) -> ViewSnapshot {
+    let Body::Html(html) = &view.body else { panic!("expected HTML view") };
+    let marker = "window.__VIEW__ = ";
+    let start = html.find(marker).expect("view must embed a snapshot") + marker.len();
+    let end = html[start..].find(";</script>").expect("snapshot must end with a script tag") + start;
+    serde_json::from_str(&html[start..end]).expect("embedded snapshot must be valid JSON")
+}
 #[test]
 fn view_events_patch_frames_without_full_refresh() {
     let mock = MockHost::install();
     let mut plugin = PrReviewLens::default();
     let inv = mock.invocation();
+    seed_meta(Meta::default());
+    seed_comments(vec![
+        Comment {
+            comment_id: 1,
+            path: "src/b.rs".into(),
+            line: 2,
+            author: "bob".into(),
+            body: "second".into(),
+            created_at: "2024-01-02T00:00:00Z".into(),
+            ..Comment::default()
+        },
+        Comment {
+            comment_id: 2,
+            path: "src/a.rs".into(),
+            line: 5,
+            author: "alice".into(),
+            body: "first".into(),
+            created_at: "2024-01-01T00:00:00Z".into(),
+            ..Comment::default()
+        },
+    ]);
+    // Boot the list frame so updates go through post_view_message.
+    let boot = snapshot_of(&plugin.render("comments", None, &inv).unwrap());
+    match boot {
+        ViewSnapshot::List(l) => {
+            assert_eq!(l.rev, 0);
+            assert_eq!(l.rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2, 1], "default order is path asc");
+        }
+        other => panic!("expected list snapshot, got {other:?}"),
+    }
+    let before = mock.view_messages().len();
     plugin
-        .handle(
-            "comments",
-            ViewEvent::Other {
-                kind: "sort".into(),
-                data: r#"{"column":4,"descending":true}"#.into(),
-            },
-            &inv,
-        )
+        .handle("comments", msg(ViewMessage::SetSort { key: "created_at".into(), descending: true }), &inv)
         .unwrap();
-    plugin
-        .handle("comments", ViewEvent::Message(r#"{"type":"filter","text":"unresolved"}"#.into()), &inv)
-        .unwrap();
+    plugin.handle("comments", msg(ViewMessage::SetFilter { filter: "unresolved".into() }), &inv).unwrap();
     assert!(mock.refreshed_views().is_empty(), "view events must not rebuild the iframe");
     let msgs = mock.view_messages();
-    assert!(msgs.iter().any(|(v, m)| v == "comments" && m.contains("list-sort")), "{msgs:?}");
+    let patches: Vec<&str> = msgs[before..].iter().map(|(_, m)| m.as_str()).collect();
+    assert_eq!(patches.len(), 2, "{patches:?}");
+    match serde_json::from_str::<ViewSnapshot>(patches[0]).unwrap() {
+        ViewSnapshot::List(l) => {
+            assert_eq!(l.rev, 1);
+            assert_eq!(l.rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1, 2], "newest first");
+            assert_eq!(l.sort, Some(SortSpec { key: SortKey::CreatedAt, descending: true }));
+        }
+        other => panic!("expected list snapshot, got {other:?}"),
+    }
+    match serde_json::from_str::<ViewSnapshot>(patches[1]).unwrap() {
+        ViewSnapshot::List(l) => {
+            assert_eq!(l.rev, 2);
+            assert_eq!(l.filter, ListFilter::Unresolved);
+            assert_eq!(l.rows.len(), 2);
+        }
+        other => panic!("expected list snapshot, got {other:?}"),
+    }
 }
 
 #[test]
@@ -44,29 +114,36 @@ fn resolve_failure_does_not_flip_the_detail_frame_state() {
         discussion_id: "disc-1".into(),
         ..Comment::default()
     };
-    let saved = SavedState {
-        pr: Some(7),
-        comments: serde_json::to_string(&[comment]).ok(),
-        source: Some(RemoteInfo { host: Host::GitCode, owner: "o".into(), repo: "r".into(), url_token: None }),
-        ..SavedState::default()
-    };
-    openidea_plugin::host::storage::set(&state_key(), &serde_json::to_string(&saved).unwrap()).unwrap();
+    seed_meta(Meta { pr: Some(7), source: Some(gitcode_source()), ..Meta::default() });
+    seed_comments(vec![comment]);
     mock.on_fetch(|_| Ok(openidea_plugin::HttpResponse {
         status: 500, headers: Vec::new(), body: b"server error".to_vec(),
     }));
 
     let mut plugin = PrReviewLens::default();
     let inv = mock.invocation();
-    plugin.handle("comments", ViewEvent::Message(r#"{"type":"open","text":"42"}"#.into()), &inv).unwrap();
-    plugin.handle("comments", ViewEvent::Message(r#"{"type":"resolve","text":""}"#.into()), &inv).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Open { id: 42 }), &inv).unwrap();
+    let detail = plugin.render("comments", None, &inv).unwrap();
+    let Body::Html(html) = &detail.body else { panic!("expected HTML") };
+    assert!(html.contains("toggle-resolve"), "detail frame renders the resolve control");
+    let before = mock.view_messages().len();
+    plugin
+        .handle("comments", msg(ViewMessage::SetResolved { comment_id: 42, resolved: true }), &inv)
+        .unwrap();
 
     let msgs = mock.view_messages();
-    assert!(msgs.iter().any(|(_, m)| m.contains("detail-error") && m.contains("500")), "{msgs:?}");
-    assert!(!msgs.iter().any(|(_, m)| m.contains("\"resolved\"")), "{msgs:?}");
-    let after: SavedState =
-        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
-    let after: Vec<Comment> = serde_json::from_str(after.comments.as_deref().unwrap()).unwrap();
-    assert!(!after[0].resolved);
+    let patches: Vec<&str> = msgs[before..].iter().map(|(_, m)| m.as_str()).collect();
+    assert_eq!(patches.len(), 1, "one fresh detail snapshot: {patches:?}");
+    match serde_json::from_str::<ViewSnapshot>(patches[0]).unwrap() {
+        ViewSnapshot::Detail(d) => {
+            assert_eq!(d.comment_id, 42);
+            assert!(!d.resolved, "a failed resolve must not flip the badge");
+            assert!(d.error.as_deref().is_some_and(|e| e.contains("500")), "{:?}", d.error);
+        }
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+    assert!(!stored_comments()[0].resolved);
 }
 
 #[test]
@@ -213,9 +290,7 @@ fn gitcode_reload_fetches_replies_by_default_with_cursor_paging() {
     assert!(result.contains("Loaded 3 review comments"), "{result}");
     assert!(result.contains("+ 2 reply threads"), "{result}");
 
-    let saved: SavedState =
-        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
-    let comments: Vec<Comment> = serde_json::from_str(saved.comments.as_deref().unwrap()).unwrap();
+    let comments = stored_comments();
     let a = comments.iter().find(|c| c.comment_id == 11).unwrap();
     assert_eq!(a.replies.len(), 1, "system notes are skipped, human replies kept: {:?}", a.replies);
     assert_eq!((a.replies[0].author.as_str(), a.replies[0].body.as_str()), ("bob", "reply a"));
@@ -295,9 +370,7 @@ fn gitcode_replies_stops_on_a_repeated_page() {
         .filter(|u| u.contains("/merge_requests/7/discussions"))
         .collect();
     assert_eq!(disc_urls.len(), 2, "the repeated page must stop paging: {disc_urls:?}");
-    let saved: SavedState =
-        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
-    let comments: Vec<Comment> = serde_json::from_str(saved.comments.as_deref().unwrap()).unwrap();
+    let comments = stored_comments();
     let b = comments.iter().find(|c| c.comment_id == 21).unwrap();
     assert!(b.replies.is_empty(), "an unvisited thread must not be invented from a repeated page");
 }
@@ -337,14 +410,13 @@ fn seed_cached_reply_state() {
         replies: vec![Reply { author: "bob".into(), body: "cached reply".into(), note_id: 13 }],
         ..Comment::default()
     };
-    let saved = SavedState {
+    seed_meta(Meta {
         pr: Some(7),
         branch: Some("pr-7".into()),
-        comments: serde_json::to_string(&[cached]).ok(),
-        source: Some(RemoteInfo { host: Host::GitCode, owner: "o".into(), repo: "r".into(), url_token: None }),
-        ..SavedState::default()
-    };
-    openidea_plugin::host::storage::set(&state_key(), &serde_json::to_string(&saved).unwrap()).unwrap();
+        source: Some(gitcode_source()),
+        ..Meta::default()
+    });
+    seed_comments(vec![cached]);
 }
 
 #[test]
@@ -365,9 +437,7 @@ fn gitcode_reload_respects_disabled_reply_refresh() {
         mock.requests().iter().all(|r| !r.url.contains("/discussions")),
         "refreshRepliesOnReload=false must skip the v4 discussions fetch"
     );
-    let saved: SavedState =
-        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
-    let cs: Vec<Comment> = serde_json::from_str(saved.comments.as_deref().unwrap()).unwrap();
+    let cs = stored_comments();
     let c = cs.iter().find(|c| c.comment_id == 11).unwrap();
     assert_eq!(c.replies.len(), 1, "cached replies must survive a disabled-refresh reload");
     assert_eq!(c.replies[0].body, "cached reply", "the skipped refresh must not fetch fresh replies");
@@ -386,9 +456,7 @@ fn gitcode_reload_keeps_cached_replies_when_reply_page_is_malformed() {
         "a malformed reply page must be reported: {:?}",
         mock.notifications()
     );
-    let saved: SavedState =
-        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
-    let cs: Vec<Comment> = serde_json::from_str(saved.comments.as_deref().unwrap()).unwrap();
+    let cs = stored_comments();
     let c = cs.iter().find(|c| c.comment_id == 11).unwrap();
     assert_eq!(c.replies.len(), 1, "a failed reply refresh must keep the cached thread");
     assert_eq!(c.replies[0].body, "cached reply");
@@ -409,13 +477,8 @@ fn load_replies_mock() -> MockHost {
         discussion_id: "disc-1".into(),
         ..Comment::default()
     };
-    let saved = SavedState {
-        pr: Some(7),
-        comments: serde_json::to_string(&[comment]).ok(),
-        source: Some(RemoteInfo { host: Host::GitCode, owner: "o".into(), repo: "r".into(), url_token: None }),
-        ..SavedState::default()
-    };
-    openidea_plugin::host::storage::set(&state_key(), &serde_json::to_string(&saved).unwrap()).unwrap();
+    seed_meta(Meta { pr: Some(7), source: Some(gitcode_source()), ..Meta::default() });
+    seed_comments(vec![comment]);
     mock.on_fetch(|req| {
         if req.url.contains("/merge_requests/7/discussions") {
             json_ok(concat!(
@@ -438,8 +501,10 @@ fn load_replies_command_patches_open_detail_view() {
     let mock = load_replies_mock();
     let mut plugin = PrReviewLens::default();
     let inv = mock.invocation();
-    // Open the detail frame first; the command must patch it in place.
-    plugin.handle("comments", ViewEvent::Message(r#"{"type":"open","text":"42"}"#.into()), &inv).unwrap();
+    // Boot the list, open the detail frame; the command must patch the open detail.
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Open { id: 42 }), &inv).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
     let before = mock.view_messages().len();
     let result = plugin.run_command("load-replies", &inv, None).unwrap().unwrap();
     assert!(result.contains("Loaded replies for 1 comment(s)"), "{result}");
@@ -457,19 +522,18 @@ fn load_replies_command_patches_open_detail_view() {
     );
 
     let msgs = mock.view_messages();
-    let patches: Vec<(&str, &str)> = msgs[before..].iter().map(|(v, m)| (v.as_str(), m.as_str())).collect();
-    assert!(patches.iter().all(|(v, _)| *v == "comments"), "{patches:?}");
-    assert!(
-        patches.iter().any(|(_, m)| m.contains("\"type\":\"detail\"") && m.contains("the reply")),
-        "the open detail frame must receive the loaded reply cards: {patches:?}"
-    );
-    assert!(
-        patches.iter().any(|(_, m)| m.contains("\"type\":\"list-comments\"") && m.contains("the reply")),
-        "the list patch must carry the updated reply payload: {patches:?}"
-    );
-    let saved: SavedState =
-        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
-    let cs: Vec<Comment> = serde_json::from_str(saved.comments.as_deref().unwrap()).unwrap();
+    let patches: Vec<&str> = msgs[before..].iter().map(|(_, m)| m.as_str()).collect();
+    assert_eq!(patches.len(), 1, "only the open detail frame is patched: {patches:?}");
+    match serde_json::from_str::<ViewSnapshot>(patches[0]).unwrap() {
+        ViewSnapshot::Detail(d) => {
+            assert_eq!(d.comment_id, 42);
+            assert_eq!(d.replies.len(), 1);
+            assert!(d.replies[0].html.contains("the reply"), "{:?}", d.replies[0].html);
+            assert_eq!(d.replies[0].author, "bob");
+        }
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+    let cs = stored_comments();
     assert_eq!(cs[0].replies.len(), 1);
     assert_eq!((cs[0].replies[0].author.as_str(), cs[0].replies[0].body.as_str()), ("bob", "the reply"));
 }
@@ -479,20 +543,21 @@ fn load_replies_command_patches_list_without_open_detail() {
     let mock = load_replies_mock();
     let mut plugin = PrReviewLens::default();
     let inv = mock.invocation();
+    plugin.render("comments", None, &inv).unwrap();
+    let before = mock.view_messages().len();
     let result = plugin.run_command("load-replies", &inv, None).unwrap().unwrap();
     assert!(result.contains("Loaded replies for 1 comment(s)"), "{result}");
 
     let msgs = mock.view_messages();
-    assert!(
-        msgs.iter().any(|(v, m)| v == "comments"
-            && m.contains("\"type\":\"list-comments\"")
-            && m.contains("the reply")),
-        "a list-only invocation must still patch the list: {msgs:?}"
-    );
-    assert!(
-        !msgs.iter().any(|(_, m)| m.contains("\"type\":\"detail\"")),
-        "no detail patch when no detail is open: {msgs:?}"
-    );
+    let patches: Vec<&str> = msgs[before..].iter().map(|(_, m)| m.as_str()).collect();
+    assert_eq!(patches.len(), 1, "one list snapshot: {patches:?}");
+    match serde_json::from_str::<ViewSnapshot>(patches[0]).unwrap() {
+        ViewSnapshot::List(l) => {
+            assert_eq!(l.rows.len(), 1);
+            assert_eq!(l.rows[0].reply_count, 1);
+        }
+        other => panic!("expected list snapshot, got {other:?}"),
+    }
 }
 
 #[test]
@@ -506,25 +571,44 @@ fn detail_html_carries_patch_state() {
         replies: vec![Reply { author: "bob".into(), body: "done".into(), note_id: 7 }],
         ..Comment::default()
     };
-    let html = detail_html::detail_html(&c, true, true, false, false, false, "", None);
-    assert!(html.contains("window.__DETAIL__"), "detail frame must carry patch state");
+    let snap = DetailSnapshot {
+        rev: 3,
+        comment_id: 42,
+        body_html: detail_html::md_body(&c.body),
+        raw_body: c.body.clone(),
+        replies: vec![ReplyView { key: "n7".into(), author: "bob".into(), html: detail_html::md_body("done") }],
+        resolved: true,
+        can_reply: true,
+        can_resolve: true,
+        is_mine: false,
+        has_url: true,
+        is_general: false,
+        error: None,
+        clear_draft: false,
+        show_ruler: false,
+        show_version: false,
+    };
+    let html = detail_html::detail_html(&c, &snap);
+    assert!(html.contains("window.__VIEW__"), "detail frame must carry the snapshot");
     assert!(html.contains("thread-replies"), "replies must be a patchable container");
-    assert!(html.contains("reply-appended"), "frame must accept appended replies");
+    assert!(html.contains("data-reply-key"), "frame must render keyed reply cards");
     assert_eq!(html.matches("</script>").count(), 2, "comment body must not break out of script");
     assert!(html.contains("\\u003c/script\\u003e"), "body escaped in embedded JSON");
-    let marker = "window.__DETAIL__ = ";
+    let marker = "window.__VIEW__ = ";
     let start = html.find(marker).unwrap() + marker.len();
     let end = html[start..].find(";</script>").unwrap() + start;
-    let initial: serde_json::Value = serde_json::from_str(&html[start..end]).unwrap();
-    assert!(
-        initial["replies"].is_array(),
-        "initial replies must be an array so renderReplies().join() works: {initial}"
-    );
-    assert_eq!(initial["replies"].as_array().unwrap().len(), 1);
-    let patch = detail_html::detail_patch(&c, None);
-    let value: serde_json::Value = serde_json::from_str(&patch).unwrap();
-    assert_eq!(value["type"], "detail");
-    assert_eq!(value["comment"]["replies"].as_array().unwrap().len(), 1);
+    let initial: ViewSnapshot = serde_json::from_str(&html[start..end]).unwrap();
+    match initial {
+        ViewSnapshot::Detail(d) => {
+            assert_eq!(d.rev, 3);
+            assert_eq!(d.comment_id, 42);
+            assert_eq!(d.replies.len(), 1);
+            assert_eq!(d.replies[0].key, "n7");
+            assert!(d.resolved);
+        }
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+    assert_eq!(html.matches("data-reply-key").count(), 1, "replies are rendered once by JS");
 }
 
 #[test]
@@ -537,11 +621,8 @@ fn gutter_actions_cache_avoids_storage_on_same_document() {
         body: "hi".into(),
         ..Comment::default()
     };
-    let saved = SavedState {
-        comments: serde_json::to_string(&[c]).ok(),
-        ..SavedState::default()
-    };
-    openidea_plugin::host::storage::set(&state_key(), &serde_json::to_string(&saved).unwrap()).unwrap();
+    seed_meta(Meta::default());
+    seed_comments(vec![c]);
     let mut plugin = PrReviewLens::default();
     let doc = Document {
         path: "/project/src/a.rs".into(),
@@ -551,7 +632,7 @@ fn gutter_actions_cache_avoids_storage_on_same_document() {
     };
     let first = plugin.gutter_actions(&doc);
     assert!(!first.is_empty());
-    openidea_plugin::host::storage::delete(&state_key()).unwrap();
+    openidea_plugin::host::storage::delete(&crate::state::comments_key(&state_scope())).unwrap();
     let second = plugin.gutter_actions(&doc);
     assert_eq!(first, second, "same document must reuse cached gutter actions without storage access");
     let _ = mock;
@@ -692,8 +773,11 @@ fn set_source_migrated_url_token_is_sent_with_bearer_scheme() {
     assert!(result.contains("Loaded 0 review comments"), "{result}");
     assert!(!result.contains("returned 401"), "{result}");
     let storage = mock.storage();
-    let persisted = storage.get(&state_key()).unwrap();
-    assert!(!persisted.contains("SYNTHETIC_TOKEN"), "token leaked into persisted state: {persisted}");
+    assert!(
+        storage.values().all(|v| !v.contains("SYNTHETIC_TOKEN")),
+        "token leaked into persisted state: {storage:?}"
+    );
+    assert!(stored_meta().source_pinned, "set-source must persist an explicit pin");
     assert!(mock.requests().iter().all(|req| bearer_of(req) == Some("SYNTHETIC_TOKEN")));
 }
 
@@ -722,30 +806,20 @@ fn non_json_comment_endpoint_is_reported() {
         Ok(openidea_plugin::HttpResponse { status: 200, headers: Vec::new(), body: b"[]".to_vec() })
     });
     let mut plugin = PrReviewLens::default();
-    let saved = SavedState {
-        branch: Some("pr-7".into()),
-        comments: Some(r#"[{"body":"SYNTHETIC_COMMENT"}]"#.into()),
-        ..SavedState::default()
-    };
-    openidea_plugin::host::storage::set(&state_key(), &serde_json::to_string(&saved).unwrap()).unwrap();
+    seed_meta(Meta { branch: Some("pr-7".into()), ..Meta::default() });
+    seed_comments(vec![Comment { body: "SYNTHETIC_COMMENT".into(), ..Comment::default() }]);
     let result = plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
     assert!(result.contains("endpoint(s) failed") && result.contains("review comments"), "{result}");
     assert!(mock.notifications().iter().any(|n| n.body.contains("review comments")));
 
     // A failed authoritative fetch must not erase the previous cache.
-    let storage = mock.storage();
-    let persisted = storage.get(&state_key()).unwrap();
-    assert!(persisted.contains("SYNTHETIC_COMMENT"), "cache was overwritten by failed fetch: {persisted}");
+    assert_eq!(stored_comments()[0].body, "SYNTHETIC_COMMENT", "cache was overwritten by failed fetch");
 }
 
 #[test]
 fn detached_head_is_treated_as_branch_changed() {
     let mock = MockHost::install().with_capabilities(&["storage", "project.read", "vcs.read"]);
-    let saved = SavedState {
-        branch: Some("feature/x".into()),
-        ..SavedState::default()
-    };
-    openidea_plugin::host::storage::set(&state_key(), &serde_json::to_string(&saved).unwrap()).unwrap();
+    seed_meta(Meta { branch: Some("feature/x".into()), ..Meta::default() });
     mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
         root: "/project".into(),
         branch: None,
@@ -758,50 +832,33 @@ fn detached_head_is_treated_as_branch_changed() {
 #[test]
 fn list_layout_ignores_unknown_and_out_of_range_widths() {
     let mock = MockHost::install().with_capabilities(&["storage"]);
-    save_layout(r#"{"order":["path","bogus","line"],"widths":{"path":5000,"line":80,"bogus":100}}"#);
+    save_layout(&serde_json::json!({
+        "order": ["path", "bogus", "line"],
+        "widths": {"path": 5000, "line": 80, "bogus": 100}
+    }));
     let storage = mock.storage();
     let stored = storage.get("columns.layout").unwrap();
-    let value: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    let value: serde_json::Value = serde_json::from_str(stored).unwrap();
     assert_eq!(value["order"], serde_json::json!(["path", "line"]));
     assert_eq!(value["widths"]["line"].as_f64(), Some(80.0));
-    let loaded: serde_json::Value = serde_json::from_str(&load_layout()).unwrap();
+    let loaded = load_layout();
     assert_eq!(loaded["order"], serde_json::json!(["path", "line"]));
     assert_eq!(loaded["widths"]["line"].as_f64(), Some(80.0));
 }
 
 #[test]
 fn markdown_links_reject_attribute_breaking_urls() {
-    let c = Comment {
-        body: "[x](https://x/&quot; onmouseover=&quot;send(1))".into(),
-        ..Comment::default()
-    };
-    let html = detail_html::detail_html(&c, false, false, false, false, false, "", None);
-    let body_end = html.find("window.__DETAIL__").unwrap_or(html.len());
-    let visible = &html[..body_end];
-    let body_start = visible.find("<p>").unwrap_or(visible.len());
-    let body_slice = &visible[body_start..];
-    assert!(!body_slice.contains("<a "), "unsafe link must not render as a link: {body_slice}");
+    let html = detail_html::md_body("[x](https://x/&quot; onmouseover=&quot;send(1))");
+    assert!(!html.contains("<a "), "unsafe link must not render as a link: {html}");
 }
 
 #[test]
 fn markdown_links_keep_query_strings() {
-    let c = Comment {
-        body: "[docs](https://example.com/a?b=1&c=2)".into(),
-        ..Comment::default()
-    };
-    let html = detail_html::detail_html(&c, false, false, false, false, false, "", None);
-    assert!(html.contains("href=\"https://example.com/a?b=1&amp;amp;c=2\""), "query string lost: {html}");
+    let html = detail_html::md_body("[docs](https://example.com/a?b=1&c=2)");
+    assert!(html.contains("href=\"https://example.com/a?b=1&amp;c=2\""), "query string lost or double-escaped: {html}");
 
-    let bad = Comment {
-        body: "[x](https://x/&quot; onmouseover=&quot;send(1))".into(),
-        ..Comment::default()
-    };
-    let bad_html = detail_html::detail_html(&bad, false, false, false, false, false, "", None);
-    let body_end = bad_html.find("window.__DETAIL__").unwrap_or(bad_html.len());
-    let visible = &bad_html[..body_end];
-    let body_start = visible.find("<p>").unwrap_or(visible.len());
-    let body_slice = &visible[body_start..];
-    assert!(!body_slice.contains("<a "), "unsafe link must not render as a link: {body_slice}");
+    let bad_html = detail_html::md_body("[x](https://x/&quot; onmouseover=&quot;send(1))");
+    assert!(!bad_html.contains("<a "), "unsafe link must not render as a link: {bad_html}");
 }
 
 #[test]
@@ -886,9 +943,9 @@ fn gitcode_list_hint_avoids_detail_lookup() {
     let cs = parse_gitcode_comments(json);
     assert_eq!(cs[0].path, "src/a.rs");
     assert_eq!(cs[0].line, 12);
-    assert!(gitcode_comment_id(&cs[0]).is_none());
+    assert_eq!(cs[0].html_url, "", "list parsing must not fabricate a permalink");
     assert!(cs[1].path.is_empty());
-    assert_eq!(gitcode_comment_id(&cs[1]), Some(2));
+    assert_eq!(cs[1].comment_id, 2);
 }
 
 #[test]
@@ -903,7 +960,7 @@ fn parses_gitcode_comments_and_detail() {
     ]"#;
     let cs = parse_gitcode_comments(json);
     assert_eq!(cs.len(), 3, "both diff_comment and pr_comment are kept");
-    assert_eq!(gitcode_comment_id(&cs[0]), Some(206066722));
+    assert_eq!(cs[0].comment_id, 206066722);
     assert_eq!(cs[0].author, "alice");
     assert!(cs[0].path.is_empty(), "path comes from the detail endpoint");
     assert!(cs[1].is_general, "pr_comment becomes a general comment");
@@ -913,11 +970,12 @@ fn parses_gitcode_comments_and_detail() {
     let detail = r#"{"id":206066722,"comment_type":"DiffNote","is_outdated":true,
       "position":{"new_path":"docs/features/mxfp8.md","old_path":"docs/features/mxfp8.md",
       "new_line":10,"position_type":"text"}}"#;
-    let full = cs[0].clone().from_gitcode_detail(detail, "Ascend", "torchtitan-ascend", 345).unwrap();
+    let mut full = cs[0].clone();
+    assert!(full.apply_gitcode_detail(detail), "a detail with a diff position must apply");
     assert_eq!(full.path, "docs/features/mxfp8.md");
     assert_eq!(full.line, 10);
     assert!(full.outdated);
-    assert!(full.html_url.starts_with("https://gitcode.com/Ascend/torchtitan-ascend/pull/345/diffs#discussion_"));
+    assert!(!cs[1].clone().apply_gitcode_detail(r#"{"id":2,"comment_type":"pr_comment"}"#));
 }
 
 #[test]
@@ -1008,15 +1066,28 @@ fn groups_github_replies_under_their_parent() {
 fn parses_gitcode_discussions_page_cursor() {
     // Real GitCode v4 shape: `data` plus the end_id/end_system_id cursor used
     // to request the next page (the `page` query parameter is ignored).
-    let page = r#"{"end_id":120,"end_system_id":119,"data":[{"id":"disc-a","notes":[]}]}"#;
+    let page = r#"{"end_id":120,"end_system_id":119,"data":[{"id":"disc-a","notes":[
+        {"id":1,"system":false,"author":{"username":"alice"},"body":"hi"},
+        {"id":2,"system":true,"author":{"username":"bot"},"body":"changed this line"},
+        {"id":3,"system":false,"author":{"name":"Bob"},"body":"reply"}
+    ]}]}"#;
     let (discussions, cursor) = parse_gitcode_discussions_page(page).unwrap();
-    assert_eq!(discussions.len(), 1);
     assert_eq!(cursor, Some((120, 119)));
-    // Some deployments return a bare array; no cursor means a single page.
-    let bare = r#"[{"id":"disc-a","notes":[]}]"#;
-    let (discussions, cursor) = parse_gitcode_discussions_page(bare).unwrap();
     assert_eq!(discussions.len(), 1);
-    assert_eq!(cursor, None);
+    assert_eq!(discussions[0].id, "disc-a");
+    assert_eq!(
+        discussions[0].notes,
+        vec![
+            GcNote { id: 1, author: "alice".into(), body: "hi".into() },
+            GcNote { id: 3, author: "Bob".into(), body: "reply".into() },
+        ],
+        "system notes are dropped and the display name is the author fallback"
+    );
+    // Some deployments return a bare array; no cursor means a single page.
+    // Numeric discussion ids are accepted too.
+    let bare = r#"[{"id":7,"notes":[]}]"#;
+    let (discussions, cursor) = parse_gitcode_discussions_page(bare).unwrap();
+    assert_eq!((discussions.len(), discussions[0].id.as_str(), cursor), (1, "7", None));
     // An error payload is not a discussions page.
     assert!(parse_gitcode_discussions_page(r#"{"error_msg":"nope"}"#).is_none());
 }
@@ -1295,11 +1366,11 @@ fn reload_resolves_fork_pr_with_head_filter() {
     );
     assert!(requests.iter().all(|r| bearer_of(r) == Some("gh_pat")));
 
-    let saved: SavedState =
-        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
+    let saved = stored_meta();
     assert_eq!(saved.pr, Some(10442));
     assert_eq!(saved.branch.as_deref(), Some("feat/native-input-method-switching"));
     assert_eq!(saved.source.as_ref().map(|s| s.owner.as_str()), Some("l0ng-ai"));
+    assert!(!saved.source_pinned, "an inferred source must stay unpinned");
 }
 
 #[test]
@@ -1425,10 +1496,10 @@ fn set_source_repo_url_still_resolves_fork_pr() {
     let result = plugin.run_command("set-source", &mock.invocation(), None).unwrap().unwrap();
     assert!(result.contains("Source set to GitHub l0ng-ai/openidea PR (from branch)"), "{result}");
     assert!(result.contains("PR #10442"), "{result}");
-    let saved: SavedState =
-        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
+    let saved = stored_meta();
     assert_eq!(saved.forced_pr, None);
     assert_eq!(saved.source.as_ref().map(|s| s.owner.as_str()), Some("l0ng-ai"));
+    assert!(saved.source_pinned, "set-source pins the explicit source");
 }
 
 fn json_ok(body: &str) -> Result<openidea_plugin::HttpResponse, openidea_plugin::Error> {
@@ -1610,20 +1681,15 @@ fn pr_less_branch_auto_reload_is_not_replayed_on_every_vcs_event() {
     }
     mock.set_vcs_repositories(vec![repo("feat/no-pr")]);
     mock.on_fetch(|_| json_ok("[]"));
-    let saved = SavedState {
-        branch: Some("old-branch".into()),
-        ..SavedState::default()
-    };
-    openidea_plugin::host::storage::set(&state_key(), &serde_json::to_string(&saved).unwrap()).unwrap();
+    seed_meta(Meta { branch: Some("old-branch".into()), ..Meta::default() });
 
     let mut plugin = PrReviewLens::default();
     let inv = mock.invocation();
     plugin.handle_events(&[openidea_plugin::Event::VcsChanged("commit".into())], &inv);
     let first_requests = mock.requests().len();
     assert_eq!(first_requests, 2, "base head probe + short fallback page");
-    let stored: SavedState =
-        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
-    assert_eq!(stored.branch.as_deref(), Some("old-branch"));
+    let stored = stored_meta();
+    assert_eq!(stored.branch, None, "a branch switch drops the old branch's cache");
     assert_eq!(stored.failed_branch.as_deref(), Some("feat/no-pr"));
     assert_eq!(mock.notifications().len(), 1, "one error notification");
 
@@ -1641,7 +1707,599 @@ fn pr_less_branch_auto_reload_is_not_replayed_on_every_vcs_event() {
     mock.set_vcs_repositories(vec![repo("feat/other")]);
     plugin.handle_events(&[openidea_plugin::Event::VcsChanged("checkout".into())], &inv);
     assert_eq!(mock.requests().len(), first_requests + 4);
-    let stored: SavedState =
-        serde_json::from_str(&openidea_plugin::host::storage::get(&state_key()).unwrap().unwrap()).unwrap();
+    let stored = stored_meta();
     assert_eq!(stored.failed_branch.as_deref(), Some("feat/other"));
+}
+
+#[test]
+fn legacy_state_blob_is_migrated_once_and_deleted() {
+    let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+    let scope = state_scope();
+    let legacy = crate::state::legacy_key(&scope);
+    let blob = serde_json::json!({
+        "pr": 7,
+        "comments": serde_json::to_string(&[Comment { comment_id: 5, body: "old".into(), ..Comment::default() }]).unwrap(),
+        "source": {"host": "GitCode", "owner": "o", "repo": "r", "url_token": null},
+        "forced_pr": null,
+        "me": "alice",
+        "branch": "pr-7",
+        "failed_branch": null,
+        "diff": null
+    });
+    openidea_plugin::host::storage::set(&legacy, &blob.to_string()).unwrap();
+
+    let mut store = Store::open();
+    let meta = store.meta().clone();
+    assert_eq!((meta.pr, meta.branch.as_deref(), meta.me.as_deref()), (Some(7), Some("pr-7"), Some("alice")));
+    assert_eq!(meta.source.as_ref().map(|s| s.host), Some(Host::GitCode));
+    assert!(meta.source_pinned, "a migrated legacy source stays pinned");
+    assert_eq!(store.comments().len(), 1);
+    assert_eq!(store.comments()[0].body, "old");
+
+    let storage = mock.storage();
+    assert!(!storage.contains_key(&legacy), "legacy blob must be deleted after migration");
+    assert!(storage.contains_key(&crate::state::meta_key(&scope)));
+    assert!(storage.contains_key(&crate::state::comments_key(&scope)));
+
+    // The split keys now exist, so a later write wins and is never re-migrated.
+    store.set_meta(Meta { pr: Some(9), ..Meta::default() });
+    assert_eq!(Store::open().meta().pr, Some(9));
+}
+
+#[test]
+fn store_split_keys_roundtrip_and_clear() {
+    let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+    let mut store = Store::open();
+    store.set_meta(Meta { pr: Some(3), branch: Some("pr-3".into()), ..Meta::default() });
+    store.set_comments(vec![Comment { comment_id: 1, body: "keep".into(), ..Comment::default() }]);
+    let scope = state_scope();
+    let storage = mock.storage();
+    assert!(storage.contains_key(&crate::state::meta_key(&scope)));
+    assert!(storage.contains_key(&crate::state::comments_key(&scope)));
+    assert!(!storage.contains_key(&crate::state::legacy_key(&scope)), "no combined blob is written any more");
+    let meta: Meta = serde_json::from_str(storage.get(&crate::state::meta_key(&scope)).unwrap()).unwrap();
+    assert_eq!(meta.pr, Some(3));
+    let comments: Vec<Comment> =
+        serde_json::from_str(storage.get(&crate::state::comments_key(&scope)).unwrap()).unwrap();
+    assert_eq!(comments[0].body, "keep");
+
+    store.clear();
+    let storage = mock.storage();
+    assert!(storage.is_empty(), "clear removes every split key: {storage:?}");
+    let mut reopened = Store::open();
+    assert_eq!(reopened.meta().pr, None);
+    assert!(reopened.comments().is_empty());
+    assert!(reopened.diff().is_none());
+}
+
+fn github_pr7_mock(remote: &str) -> MockHost {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.github.com", "project.read", "vcs.read",
+    ]);
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("pr-7".into()),
+        remotes: vec![("origin".into(), remote.into())],
+        ..Default::default()
+    }]);
+    mock.on_fetch(|_| json_ok("[]"));
+    mock
+}
+
+#[test]
+fn inferred_source_is_rederived_when_remote_changes() {
+    let mock = github_pr7_mock("https://github.com/new/repo.git");
+    seed_meta(Meta {
+        source: Some(RemoteInfo { owner: "old".into(), repo: "repo".into(), ..github_source() }),
+        source_pinned: false,
+        branch: Some("pr-7".into()),
+        ..Meta::default()
+    });
+    let mut plugin = PrReviewLens::default();
+    plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
+    let urls: Vec<String> = mock.requests().iter().map(|r| r.url.clone()).collect();
+    assert!(urls.iter().all(|u| !u.contains("/repos/old/")), "a stale inferred source must not be queried: {urls:?}");
+    assert!(urls.iter().any(|u| u.contains("/repos/new/repo/pulls/7/comments")), "{urls:?}");
+    let saved = stored_meta();
+    assert_eq!(saved.source.as_ref().map(|s| s.owner.as_str()), Some("new"));
+    assert!(!saved.source_pinned);
+}
+
+#[test]
+fn pinned_source_survives_remote_change() {
+    let mock = github_pr7_mock("https://github.com/new/repo.git");
+    seed_meta(Meta {
+        source: Some(RemoteInfo { owner: "old".into(), repo: "repo".into(), ..github_source() }),
+        source_pinned: true,
+        branch: Some("pr-7".into()),
+        ..Meta::default()
+    });
+    let mut plugin = PrReviewLens::default();
+    plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
+    let urls: Vec<String> = mock.requests().iter().map(|r| r.url.clone()).collect();
+    assert!(urls.iter().any(|u| u.contains("/repos/old/repo/pulls/7/comments")), "{urls:?}");
+    assert!(urls.iter().all(|u| !u.contains("/repos/new/")), "a pinned source overrides the remote: {urls:?}");
+    let saved = stored_meta();
+    assert_eq!(saved.source.as_ref().map(|s| s.owner.as_str()), Some("old"));
+    assert!(saved.source_pinned);
+}
+
+#[test]
+fn partial_failure_keeps_cache_decorations_and_count_consistent() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.github.com", "project.read", "vcs.read",
+    ]);
+    mock.set_setting("showInline", "true");
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("pr-7".into()),
+        remotes: vec![("origin".into(), "https://github.com/o/r.git".into())],
+        ..Default::default()
+    }]);
+    mock.on_fetch(|req| {
+        if req.url.contains("/issues/7/comments") {
+            return Ok(openidea_plugin::HttpResponse { status: 403, headers: Vec::new(), body: b"forbidden".to_vec() });
+        }
+        if req.url.contains("/pulls/7/comments") {
+            return json_ok(r#"[{"id":1,"path":"src/new.rs","line":9,"user":{"login":"bob"},"body":"fresh"}]"#);
+        }
+        json_ok("[]")
+    });
+    seed_meta(Meta { branch: Some("pr-7".into()), ..Meta::default() });
+    seed_comments(vec![Comment {
+        comment_id: 2,
+        path: "src/old.rs".into(),
+        line: 4,
+        author: "alice".into(),
+        body: "cached".into(),
+        ..Comment::default()
+    }]);
+
+    let mut plugin = PrReviewLens::default();
+    let result = plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
+    assert!(result.contains("Loaded 1 review comments") && result.contains("endpoint(s) failed"), "{result}");
+    let stored = stored_comments();
+    assert_eq!(stored.len(), 1, "the failed fetch must not replace the cache with a partial list");
+    assert_eq!((stored[0].comment_id, stored[0].body.as_str()), (2, "cached"));
+    let decos = mock.markdown_decorations();
+    assert!(
+        decos.keys().any(|(set, path)| set == SET && path.ends_with("src/old.rs")),
+        "decorations must match the cached comments: {decos:?}"
+    );
+    assert!(
+        !decos.keys().any(|(_, path)| path.ends_with("src/new.rs")),
+        "the failed fetch's partial comments must not be drawn: {decos:?}"
+    );
+}
+
+#[test]
+fn branch_switch_clears_cache_before_failed_load() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.github.com", "project.read", "vcs.read",
+    ]);
+    mock.set_setting("showInline", "true");
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("feat/no-pr".into()),
+        remotes: vec![("origin".into(), "https://github.com/l0ng-ai/openidea.git".into())],
+        ..Default::default()
+    }]);
+    mock.on_fetch(|_| json_ok("[]"));
+    seed_meta(Meta { pr: Some(7), branch: Some("old-branch".into()), ..Meta::default() });
+    seed_comments(vec![Comment {
+        comment_id: 1,
+        path: "src/old.rs".into(),
+        line: 3,
+        author: "alice".into(),
+        body: "stale".into(),
+        ..Comment::default()
+    }]);
+
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    plugin.handle_events(
+        &[
+            openidea_plugin::Event::VcsChanged("checkout".into()),
+            openidea_plugin::Event::FileOpened("/project/src/old.rs".into()),
+        ],
+        &inv,
+    );
+    assert_eq!(mock.notifications().len(), 1, "the failed load is reported once");
+    let stored = stored_meta();
+    assert_eq!(stored.pr, None, "the old branch's PR must not survive the switch");
+    assert_eq!(stored.branch, None);
+    assert_eq!(stored.failed_branch.as_deref(), Some("feat/no-pr"));
+    assert!(stored_comments().is_empty(), "stale comments must be dropped even when the load fails");
+    assert!(mock.markdown_decorations().is_empty(), "old markers must be cleared: {:?}", mock.markdown_decorations());
+}
+
+#[test]
+fn list_rows_filter_and_sort_in_rust() {
+    let mock = MockHost::install();
+    let inv = mock.invocation();
+    seed_meta(Meta::default());
+    seed_comments(vec![
+        Comment { comment_id: 1, path: "src/a.rs".into(), line: 20, author: "b".into(), body: "x".into(), ..Comment::default() },
+        Comment { comment_id: 2, path: "src/a.rs".into(), line: 5, author: "a".into(), body: "y".into(), ..Comment::default() },
+        Comment {
+            comment_id: 3,
+            path: "src/b.rs".into(),
+            line: 1,
+            author: "c".into(),
+            body: "z".into(),
+            resolved: true,
+            ..Comment::default()
+        },
+        Comment {
+            comment_id: 4,
+            path: String::new(),
+            author: "d".into(),
+            body: "general".into(),
+            is_general: true,
+            ..Comment::default()
+        },
+    ]);
+    let mut plugin = PrReviewLens::default();
+    let list = |p: &mut PrReviewLens| match snapshot_of(&p.render("comments", None, &inv).unwrap()) {
+        ViewSnapshot::List(l) => l,
+        other => panic!("expected list snapshot, got {other:?}"),
+    };
+    // Default order: path ascending; an empty path (general comment) sorts first.
+    assert_eq!(list(&mut plugin).rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![4, 2, 1, 3]);
+    // Path descending keeps lines ascending inside a file.
+    plugin.handle("comments", msg(ViewMessage::SetSort { key: "path".into(), descending: true }), &inv).unwrap();
+    assert_eq!(list(&mut plugin).rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![3, 2, 1, 4]);
+    // Resolved/unresolved filters exclude general comments.
+    plugin.handle("comments", msg(ViewMessage::SetFilter { filter: "resolved".into() }), &inv).unwrap();
+    assert_eq!(list(&mut plugin).rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![3]);
+    plugin.handle("comments", msg(ViewMessage::SetFilter { filter: "unresolved".into() }), &inv).unwrap();
+    assert_eq!(list(&mut plugin).rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2, 1]);
+    assert!(mock.refreshed_views().is_empty(), "list updates stay inside the list document");
+}
+
+#[test]
+fn open_and_back_switch_documents_with_refresh() {
+    let mock = MockHost::install();
+    let inv = mock.invocation();
+    seed_meta(Meta::default());
+    seed_comments(vec![
+        Comment {
+            comment_id: 42,
+            path: "src/a.rs".into(),
+            line: 5,
+            author: "alice".into(),
+            body: "hi".into(),
+            ..Comment::default()
+        },
+        Comment {
+            comment_id: 43,
+            path: "src/b.rs".into(),
+            line: 7,
+            author: "bob".into(),
+            body: "yo".into(),
+            ..Comment::default()
+        },
+    ]);
+    let mut plugin = PrReviewLens::default();
+    assert!(matches!(snapshot_of(&plugin.render("comments", None, &inv).unwrap()), ViewSnapshot::List(_)));
+    // Open switches to a separate detail document: full refresh, no snapshot post.
+    plugin.handle("comments", msg(ViewMessage::Open { id: 42 }), &inv).unwrap();
+    assert_eq!(mock.refreshed_views(), vec!["comments".to_owned()]);
+    assert!(mock.view_messages().is_empty());
+    match snapshot_of(&plugin.render("comments", None, &inv).unwrap()) {
+        ViewSnapshot::Detail(d) => assert_eq!((d.comment_id, d.can_reply, d.can_resolve), (42, false, false)),
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+    // Switching to another thread while the detail document is open rebuilds it
+    // (the document's static header belongs to one comment).
+    plugin.handle("comments", msg(ViewMessage::Open { id: 43 }), &inv).unwrap();
+    assert_eq!(mock.refreshed_views().len(), 2);
+    match snapshot_of(&plugin.render("comments", None, &inv).unwrap()) {
+        ViewSnapshot::Detail(d) => assert_eq!(d.comment_id, 43),
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+    // Messages targeting a different comment than the open thread are ignored.
+    let before = mock.view_messages().len();
+    plugin.handle("comments", msg(ViewMessage::SetResolved { comment_id: 42, resolved: true }), &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Edit { comment_id: 42, body: "x".into() }), &inv).unwrap();
+    assert_eq!(mock.view_messages().len(), before, "stale target ids must be ignored");
+    assert!(stored_comments().iter().all(|c| !c.resolved && c.body != "x"));
+    // Back returns to the list document.
+    plugin.handle("comments", msg(ViewMessage::Back), &inv).unwrap();
+    assert_eq!(mock.refreshed_views().len(), 3);
+    assert!(matches!(snapshot_of(&plugin.render("comments", None, &inv).unwrap()), ViewSnapshot::List(_)));
+}
+
+#[test]
+fn reply_success_appends_reply_and_clears_draft() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_secret(TOKEN_GITCODE, "gitcode_pat");
+    mock.on_fetch(|req| {
+        if req.method.eq_ignore_ascii_case("POST") && req.url.ends_with("/discussions/disc-1/comments") {
+            return json_ok(r#"{"id":99}"#);
+        }
+        json_ok("[]")
+    });
+    seed_meta(Meta { pr: Some(7), source: Some(gitcode_source()), me: Some("alice".into()), ..Meta::default() });
+    seed_comments(vec![Comment {
+        comment_id: 42,
+        path: "src/a.rs".into(),
+        line: 5,
+        author: "alice".into(),
+        body: "question".into(),
+        discussion_id: "disc-1".into(),
+        ..Comment::default()
+    }]);
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Open { id: 42 }), &inv).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
+    let before = mock.view_messages().len();
+    plugin.handle("comments", msg(ViewMessage::Reply { body: "  thanks  ".into() }), &inv).unwrap();
+    let msgs = mock.view_messages();
+    let patches: Vec<&str> = msgs[before..].iter().map(|(_, m)| m.as_str()).collect();
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    match serde_json::from_str::<ViewSnapshot>(patches[0]).unwrap() {
+        ViewSnapshot::Detail(d) => {
+            assert_eq!(d.replies.len(), 1);
+            assert_eq!((d.replies[0].author.as_str(), d.replies[0].key.as_str()), ("alice", "i0"));
+            assert!(d.replies[0].html.contains("thanks"));
+            assert!(d.clear_draft, "a successful reply clears the composer draft");
+            assert!(d.error.is_none());
+        }
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+    let posted = mock.requests().into_iter().find(|r| r.method.eq_ignore_ascii_case("POST")).unwrap();
+    assert!(
+        posted.url.ends_with("https://api.gitcode.com/api/v5/repos/o/r/pulls/7/discussions/disc-1/comments"),
+        "{}",
+        posted.url
+    );
+    let payload = String::from_utf8_lossy(posted.body.as_deref().unwrap_or(&[]));
+    assert!(payload.contains("thanks") && !payload.contains("  thanks  "), "reply body must be trimmed: {payload}");
+    assert_eq!(stored_comments()[0].replies.len(), 1);
+}
+
+#[test]
+fn reply_failure_reports_error_and_keeps_draft() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_secret(TOKEN_GITCODE, "gitcode_pat");
+    mock.on_fetch(|req| {
+        if req.method.eq_ignore_ascii_case("POST") {
+            return Ok(openidea_plugin::HttpResponse { status: 500, headers: Vec::new(), body: b"boom".to_vec() });
+        }
+        json_ok("[]")
+    });
+    seed_meta(Meta { pr: Some(7), source: Some(gitcode_source()), me: Some("alice".into()), ..Meta::default() });
+    seed_comments(vec![Comment {
+        comment_id: 42,
+        path: "src/a.rs".into(),
+        line: 5,
+        author: "alice".into(),
+        body: "question".into(),
+        discussion_id: "disc-1".into(),
+        ..Comment::default()
+    }]);
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Open { id: 42 }), &inv).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
+    let before = mock.view_messages().len();
+    plugin.handle("comments", msg(ViewMessage::Reply { body: "thanks".into() }), &inv).unwrap();
+    let msgs = mock.view_messages();
+    let patches: Vec<&str> = msgs[before..].iter().map(|(_, m)| m.as_str()).collect();
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    match serde_json::from_str::<ViewSnapshot>(patches[0]).unwrap() {
+        ViewSnapshot::Detail(d) => {
+            assert!(d.replies.is_empty(), "a failed reply must not be appended");
+            assert!(!d.clear_draft, "a failed reply keeps the draft for retry");
+            assert!(d.error.as_deref().is_some_and(|e| e.contains("500")), "{:?}", d.error);
+        }
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+    assert!(stored_comments()[0].replies.is_empty());
+}
+
+#[test]
+fn edit_requires_matching_author_and_patches_store() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_secret(TOKEN_GITCODE, "gitcode_pat");
+    mock.on_fetch(|req| {
+        if req.method.eq_ignore_ascii_case("PATCH") && req.url.ends_with("/pulls/comments/42") {
+            return json_ok(r#"{"id":42}"#);
+        }
+        json_ok("[]")
+    });
+    seed_meta(Meta { pr: Some(7), source: Some(gitcode_source()), me: Some("alice".into()), ..Meta::default() });
+    seed_comments(vec![
+        Comment {
+            comment_id: 42,
+            path: "src/a.rs".into(),
+            line: 5,
+            author: "alice".into(),
+            body: "old".into(),
+            discussion_id: "disc-1".into(),
+            ..Comment::default()
+        },
+        Comment {
+            comment_id: 43,
+            path: "src/b.rs".into(),
+            line: 6,
+            author: "bob".into(),
+            body: "bob's".into(),
+            discussion_id: "disc-2".into(),
+            ..Comment::default()
+        },
+    ]);
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Open { id: 42 }), &inv).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Edit { comment_id: 42, body: "  new body  ".into() }), &inv).unwrap();
+    let patches: Vec<String> = mock.view_messages().into_iter().map(|(_, m)| m).collect();
+    match serde_json::from_str::<ViewSnapshot>(patches.last().unwrap()).unwrap() {
+        ViewSnapshot::Detail(d) => {
+            assert_eq!(d.raw_body, "new body");
+            assert!(d.body_html.contains("new body"));
+            assert!(d.error.is_none());
+        }
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+    let patch_reqs: Vec<_> = mock.requests().into_iter().filter(|r| r.method.eq_ignore_ascii_case("PATCH")).collect();
+    assert_eq!(patch_reqs.len(), 1);
+    assert!(patch_reqs[0].url.ends_with("https://api.gitcode.com/api/v5/repos/o/r/pulls/comments/42"), "{}", patch_reqs[0].url);
+    let payload = String::from_utf8_lossy(patch_reqs[0].body.as_deref().unwrap_or(&[]));
+    assert!(payload.contains("new body"), "{payload}");
+    assert_eq!(stored_comments()[0].body, "new body");
+
+    // Another author's comment cannot be edited, even if targeted directly.
+    plugin.handle("comments", msg(ViewMessage::Open { id: 43 }), &inv).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Edit { comment_id: 43, body: "hacked".into() }), &inv).unwrap();
+    assert_eq!(
+        mock.requests().iter().filter(|r| r.method.eq_ignore_ascii_case("PATCH")).count(),
+        1,
+        "no PATCH may be sent for another author's comment"
+    );
+    let patches: Vec<String> = mock.view_messages().into_iter().map(|(_, m)| m).collect();
+    match serde_json::from_str::<ViewSnapshot>(patches.last().unwrap()).unwrap() {
+        ViewSnapshot::Detail(d) => {
+            assert!(d.error.as_deref().is_some_and(|e| e.contains("only edit your own comments")), "{:?}", d.error);
+            assert_eq!(d.raw_body, "bob's");
+        }
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+    assert_eq!(stored_comments()[1].body, "bob's");
+}
+
+#[test]
+fn gitcode_enrichment_sets_permalink_even_when_detail_fails() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("pr-7".into()),
+        remotes: vec![("origin".into(), "https://gitcode.com/o/r.git".into())],
+        ..Default::default()
+    }]);
+    mock.on_fetch(|req| {
+        if req.url.ends_with("/pulls/7") {
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        if req.url.ends_with("/pulls/7/files") {
+            return json_ok("[]");
+        }
+        if req.url.contains("/pulls/7/comments") {
+            return json_ok(concat!(
+                r#"[{"id":11,"body":"fix","comment_type":"diff_comment","discussion_id":"disc-a","#,
+                r#""user":{"login":"alice"}}]"#
+            ));
+        }
+        if req.url.contains("/pulls/comments/11") {
+            return Ok(openidea_plugin::HttpResponse { status: 404, headers: Vec::new(), body: b"not found".to_vec() });
+        }
+        if req.url.ends_with("/user") {
+            return json_ok(r#"{"login":"me"}"#);
+        }
+        json_ok("[]")
+    });
+    let mut plugin = PrReviewLens::default();
+    let result = plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
+    assert!(result.contains("1 detail lookups failed"), "{result}");
+    let cs = stored_comments();
+    assert_eq!(cs.len(), 1, "a failed detail lookup must not drop the comment");
+    assert_eq!(cs[0].html_url, "https://gitcode.com/o/r/pull/7/diffs#discussion_disc-a");
+    assert!(cs[0].path.is_empty());
+}
+
+#[test]
+fn add_comment_persists_to_store_with_author_and_time() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.open_editor("/project/src/a.rs", "rust", "fn main() {}\n", &[(11, 0, 11, 0)]);
+    mock.on_fetch(|req| {
+        if req.method.eq_ignore_ascii_case("POST") && req.url.ends_with("/pulls/7/comments") {
+            return json_ok(r#"{"id":55,"discussion_id":"disc-new"}"#);
+        }
+        if req.url.ends_with("/pulls/comments/55") {
+            return json_ok(concat!(
+                r#"{"id":55,"discussion_id":"disc-new","user":{"login":"alice"},"#,
+                r#""html_url":"https://gitcode.com/o/r/pull/7/diffs#discussion_disc-new","#,
+                r#""created_at":"2024-05-06T07:08:09Z","position":{"new_path":"src/a.rs","new_line":12}}"#
+            ));
+        }
+        json_ok("[]")
+    });
+    seed_meta(Meta { pr: Some(7), source: Some(gitcode_source()), me: Some("alice".into()), ..Meta::default() });
+    Store::open().set_diff(Some(DiffCache {
+        host: Host::GitCode,
+        repo: "o/r".into(),
+        pr: 7,
+        head_sha: "abc123".into(),
+        files: vec![ChangedFile { path: "src/a.rs".into(), lines: vec![12] }],
+    }));
+    mock.answer_next_prompt(Some(&["looks good"]));
+
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    plugin.render("comments", None, &inv).unwrap();
+    let result = plugin.run_command("add-comment", &inv, Some("12")).unwrap().unwrap();
+    assert!(result.contains("Comment posted on line 12"), "{result}");
+    let posted = mock.requests().into_iter().find(|r| r.method.eq_ignore_ascii_case("POST")).unwrap();
+    assert!(posted.url.ends_with("https://api.gitcode.com/api/v5/repos/o/r/pulls/7/comments"), "{}", posted.url);
+    let payload: serde_json::Value = serde_json::from_slice(posted.body.as_deref().unwrap()).unwrap();
+    assert_eq!((payload["path"].as_str(), payload["position"].as_u64()), (Some("src/a.rs"), Some(12)));
+    let cs = stored_comments();
+    assert_eq!(cs.len(), 1);
+    assert_eq!(cs[0].comment_id, 55);
+    assert_eq!(cs[0].discussion_id, "disc-new");
+    assert_eq!(cs[0].author, "alice");
+    assert_eq!(cs[0].created_at, "2024-05-06T07:08:09Z");
+    assert_eq!(cs[0].html_url, "https://gitcode.com/o/r/pull/7/diffs#discussion_disc-new");
+    // The open list frame receives a fresh snapshot with the new row.
+    let msgs = mock.view_messages();
+    match serde_json::from_str::<ViewSnapshot>(msgs.last().map(|(_, m)| m.as_str()).unwrap()).unwrap() {
+        ViewSnapshot::List(l) => assert_eq!(l.rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![55]),
+        other => panic!("expected list snapshot, got {other:?}"),
+    }
+}
+
+#[test]
+fn markdown_escapes_once_and_renders_blocks() {
+    let html = detail_html::md_body(
+        "**a & b** <x> `c<d`\n\n# Title\n- item\n1. first\n> quote\n---\n```rust\nlet x = 1 < 2;\n```",
+    );
+    assert!(html.contains("<strong>a &amp; b</strong>"), "{html}");
+    assert!(html.contains("&lt;x&gt;"), "raw HTML must be escaped: {html}");
+    assert!(html.contains("<code>c&lt;d</code>"), "{html}");
+    assert!(html.contains("<h2>Title</h2>"), "{html}");
+    assert!(html.contains("<div class=\"li\">item</div>"), "{html}");
+    assert!(html.contains("<div class=\"li oli\"><span class=\"num\">1.</span> first</div>"), "{html}");
+    assert!(html.contains("<blockquote>quote</blockquote>"), "{html}");
+    assert!(html.contains("<hr>"), "{html}");
+    assert!(html.contains("<pre><code class=\"lang-rust\">let x = 1 &lt; 2;\n</code></pre>"), "{html}");
+    // Consecutive plain lines merge into one paragraph with <br>.
+    assert_eq!(detail_html::md_body("one\ntwo"), "<p>one<br>two</p>");
+    // Text is escaped exactly once: an entity in the source stays literal text.
+    assert_eq!(detail_html::md_body("a &amp; b"), "<p>a &amp;amp; b</p>");
+}
+
+#[test]
+fn layout_always_loads_as_a_json_object() {
+    let mock = MockHost::install().with_capabilities(&["storage"]);
+    assert_eq!(load_layout(), serde_json::json!({"order": [], "widths": {}}));
+    openidea_plugin::host::storage::set("columns.layout", "not json").unwrap();
+    assert_eq!(load_layout(), serde_json::json!({"order": [], "widths": {}}));
+    let _ = mock;
 }

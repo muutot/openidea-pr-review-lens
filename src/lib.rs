@@ -8,8 +8,10 @@
 //! - [`model`] — shared data types, remote/branch parsing, host payload parsers
 //! - [`api`] — HTTP access and PR resolution
 //! - [`diff`] — PR-head diff parsing and cached line sets
-//! - [`state`] — storage keys, cached state, settings helpers
-//! - [`views`] — sandboxed HTML list/detail documents and patch messages
+//! - [`state`] — split persistence (`meta`/`comments`/`diff`), session store,
+//!   Rust-owned view state, layout and settings helpers
+//! - [`views`] — sandboxed HTML list/detail documents and the typed snapshot
+//!   protocol (`ViewSnapshot` / `ViewMessage`)
 //! - [`plugin`] — host entry points (commands, events, gutter, views)
 
 mod api;
@@ -24,22 +26,25 @@ mod tests;
 
 pub use api::{
     TOKEN_GH, TOKEN_GITCODE, IgnoreFilters, api_get, api_post_json, authorized, encode_query_value,
-    fetch_diff_cache, is_ignored_author, is_ignored_body, new_comment_payload, parse_head_sha,
-    pick_pr_number, resolve_pr, resolve_pr_with_owners,
+    fetch_diff_cache, new_comment_payload, parse_head_sha, pick_pr_number, resolve_pr, resolve_pr_with_owners,
 };
 pub use diff::{ChangedFile, DiffCache, parse_gitcode_files, parse_unified_diff};
 pub use model::{
-    Comment, Host, RemoteInfo, Reply, decorations, gitcode_comment_id, head_owner_candidates, hover,
+    Comment, GcDiscussion, GcDiscussionsPage, GcNote, Host, RemoteInfo, Reply, decorations, head_owner_candidates, hover,
     owner_repo, parse_comments, parse_comments_for, parse_comments_pages, parse_general_comments,
-    parse_general_comments_gitcode, parse_gitcode_comments, parse_gitcode_discussions_page,
-    parse_reviews, parse_source_url, pr_from_branch, remote_info, same_file,
+    parse_gitcode_comments, parse_gitcode_discussions_page, parse_reviews, parse_source_url, pr_from_branch,
+    remote_info, same_file,
 };
 pub use plugin::PrReviewLens;
+pub use state::{
+    Meta, Mode, Scope, Store, UiState, bool_setting, branch_changed_since_cache, current_branch, current_root,
+    load_layout, save_layout, stable_hash, state_scope, usize_setting,
+};
 pub use views::detail as detail_html;
 pub use views::list as list_html;
-pub use state::{
-    SavedState, bool_setting, branch_changed_since_cache, current_root, load_layout, load_state, save_layout,
-    save_state, stable_hash, state_key, usize_setting,
+pub use views::{
+    DetailSnapshot, ListFilter, ListRow, ListSnapshot, ReplyView, SortKey, SortSpec, ViewMessage, ViewSnapshot,
+    decode_view_message,
 };
 
 const SET: &str = "pr-review-lens";

@@ -1,11 +1,10 @@
-pub const TOKEN_GH: &str = "gh";
-pub const TOKEN_GITCODE: &str = "gitcode";
+pub use crate::model::{TOKEN_GITCODE, TOKEN_GH};
 
-use openidea_plugin::{Error, host};
+use openidea_plugin::{Error, Task, host};
 
 use crate::{
-    diff::{DiffCache, ChangedFile, parse_gitcode_files, parse_unified_diff},
-    model::{Host, RemoteInfo, pr_from_branch},
+    diff::{ChangedFile, DiffCache, parse_gitcode_files, parse_unified_diff},
+    model::{Comment, Host, RemoteInfo, pr_from_branch},
 };
 
 /// Build the platform-specific JSON body for a new inline review comment.
@@ -72,27 +71,6 @@ impl IgnoreFilters {
     }
 }
 
-/// Authors listed in the `ignoredAuthors` setting (comma-separated logins)
-/// are hidden from the review list. Exact, case-insensitive match — no
-/// guessing from a name: the host APIs give no reliable bot flag.
-pub fn is_ignored_author(author: &str) -> bool {
-    let Some(list) = host::setting_string("ignoredAuthors") else { return false };
-    let a = author.trim().to_ascii_lowercase();
-    list.split(',').any(|n| n.trim().to_ascii_lowercase() == a)
-}
-
-/// Comments whose body **equals** any configured phrase (comma-separated in
-/// `ignoredPhrases`) are hidden — e.g. `/lgtm`, `/approve`, `compile`.
-/// No phrases are built in; an empty setting hides nothing.
-pub fn is_ignored_body(body: &str) -> bool {
-    let Some(list) = host::setting_string("ignoredPhrases") else { return false };
-    let b = body.trim().to_ascii_lowercase();
-    list.split(',').any(|p| {
-        let p = p.trim().to_ascii_lowercase();
-        !p.is_empty() && b == p
-    })
-}
-
 /// Attach the host's Bearer credential to a request. A URL-embedded token
 /// (GitCode) takes precedence; otherwise the host's keychain secret is used
 /// when set. This is the single place that knows the host's auth convention.
@@ -126,9 +104,30 @@ fn api_get_accept(url: &str, remote_token: Option<&str>, info: &RemoteInfo, acce
     Ok(resp.text())
 }
 
+/// Send a JSON request body (`POST` / `PATCH` / `PUT`) with the host's auth
+/// and return the response text on 2xx. The single write path for comments,
+/// edits and resolves.
+pub(crate) fn send_json(method: &str, url: &str, info: &RemoteInfo, body: &str) -> Result<String, Error> {
+    let mut req = openidea_plugin::HttpRequest::post(url, body.to_owned());
+    req.method = method.to_owned();
+    let req = authorized(req, info, None)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json");
+    let resp = host::fetch(&req)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(Error::Invalid(format!(
+            "{} returned {}: {}",
+            info.host.label(),
+            resp.status,
+            resp.text().chars().take(200).collect::<String>()
+        )));
+    }
+    Ok(resp.text())
+}
+
 /// Fetch the PR head diff so gutter "+" actions only appear on changed lines.
 pub fn fetch_diff_cache(info: &RemoteInfo, pr: u32) -> Result<DiffCache, Error> {
-    let base = format!("{}/repos/{}/{}/pulls/{pr}", info.host.api_base(), info.owner, info.repo);
+    let base = format!("{}/pulls/{pr}", info.api_repo());
     let detail = api_get(&base, info.url_token.as_deref(), info)?;
     let head_sha = parse_head_sha(&detail).ok_or_else(|| Error::Invalid("PR has no head commit".into()))?;
     let parsed = match info.host {
@@ -154,19 +153,54 @@ pub fn fetch_diff_cache(info: &RemoteInfo, pr: u32) -> Result<DiffCache, Error> 
 }
 
 pub fn api_post_json(url: &str, info: &RemoteInfo, body: &str) -> Result<String, Error> {
-    let req = authorized(openidea_plugin::HttpRequest::post(url, body.to_owned()), info, None)
-        .header("Accept", "application/json")
-        .header("Content-Type", "application/json");
-    let resp = host::fetch(&req)?;
-    if !(200..300).contains(&resp.status) {
-        return Err(Error::Invalid(format!(
-            "{} returned {}: {}",
-            info.host.label(),
-            resp.status,
-            resp.text().chars().take(200).collect::<String>()
-        )));
+    send_json("POST", url, info, body)
+}
+
+/// Current GitCode login (`GET /user`), used to label locally appended replies
+/// and to decide whether the open comment is editable. Best-effort.
+pub(crate) fn gitcode_login(info: &RemoteInfo) -> Option<String> {
+    let url = format!("{}/user", info.host.api_base());
+    api_get(&url, info.url_token.as_deref(), info)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("login").and_then(|s| s.as_str()).map(str::to_owned))
+}
+
+/// Fill path/line/permalink for GitCode line comments. The v5 list endpoint
+/// omits `diff_file`/`diff_position` on some deployments, so comments without
+/// a path are completed from `GET /pulls/comments/{id}`. Every line comment
+/// gets a discussion permalink (GitCode has no per-comment URL). A failed
+/// detail lookup keeps the comment (with its permalink) and counts toward
+/// `detail_failures` instead of silently dropping the note.
+pub(crate) fn enrich_gitcode_comments(
+    info: &RemoteInfo,
+    pr: u32,
+    comments: Vec<Comment>,
+    task: &Task,
+    detail_failures: &mut usize,
+) -> Result<Vec<Comment>, Error> {
+    let total = comments.len() as u32;
+    let mut out = Vec::with_capacity(comments.len());
+    for (i, mut c) in comments.into_iter().enumerate() {
+        if task.is_cancelled() {
+            return Err(Error::Invalid("cancelled".into()));
+        }
+        task.report(i as u32, Some(total), None);
+        if !c.is_general && c.path.is_empty() {
+            let url = format!("{}/pulls/comments/{}", info.api_repo(), c.comment_id);
+            let applied = api_get(&url, info.url_token.as_deref(), info)
+                .map(|detail| c.apply_gitcode_detail(&detail))
+                .unwrap_or(false);
+            if !applied {
+                *detail_failures += 1;
+            }
+        }
+        if !c.is_general && c.html_url.is_empty() && !c.discussion_id.is_empty() {
+            c.html_url = info.gitcode_discussion_url(pr, &c.discussion_id);
+        }
+        out.push(c);
     }
-    Ok(resp.text())
+    Ok(out)
 }
 
 /// Maximum candidate head-owner `head=` probes per resolution. The tracking
@@ -322,12 +356,7 @@ fn resolve_pr_inner(
                 return Err(Error::Invalid("cancelled".into()));
             }
             let head = format!("{}%3A{}", encode_query_value(owner), encode_query_value(branch));
-            let url = format!(
-                "{}/repos/{}/{}/pulls?state=all&head={head}&per_page=100",
-                info.host.api_base(),
-                info.owner,
-                info.repo
-            );
+            let url = format!("{}/pulls?state=all&head={head}&per_page=100", info.api_repo());
             let body = api_get(&url, info.url_token.as_deref(), info)?;
             let pulls = parse_pulls_body(&body, info)?;
             if let Some(n) = note(&pulls) {
@@ -340,22 +369,14 @@ fn resolve_pr_inner(
             return Err(Error::Invalid("cancelled".into()));
         }
         let url = match info.host {
-            Host::GitHub => format!(
-                "{}/repos/{}/{}/pulls?state=all&sort=updated&direction=desc&per_page=100&page={page}",
-                info.host.api_base(),
-                info.owner,
-                info.repo
-            ),
+            Host::GitHub => {
+                format!("{}/pulls?state=all&sort=updated&direction=desc&per_page=100&page={page}", info.api_repo())
+            }
             Host::GitCode => {
                 if page > 1 {
                     break;
                 }
-                format!(
-                    "{}/repos/{}/{}/pulls?state=all&per_page=100",
-                    info.host.api_base(),
-                    info.owner,
-                    info.repo
-                )
+                format!("{}/pulls?state=all&per_page=100", info.api_repo())
             }
         };
         let body = api_get(&url, info.url_token.as_deref(), info)?;
@@ -369,4 +390,3 @@ fn resolve_pr_inner(
     }
     Ok(best_closed)
 }
-

@@ -1,18 +1,23 @@
 //! Self-contained HTML for the PR Review Lens comment list, with a native-
-//! looking filter dropdown (All / Unresolved / Resolved) over the comment table.
+//! looking filter dropdown (All / Unresolved / Resolved / Not outdated) over
+//! the comment table.
 //!
 //! Rendered in the sandboxed iframe: inline CSS/JS only, `--openidea-*` theme
 //! vars injected, state exchange via `openidea.postMessage` / `onMessage`.
-//! Columns are data-driven so they can be dragged to reorder.
+//! The iframe only projects the latest [`ListSnapshot`]: rows arrive already
+//! filtered and sorted by Rust. Columns are data-driven so they can be dragged
+//! to reorder and resized.
+
+use super::{ListSnapshot, ViewSnapshot, json_for_script};
 
 const STYLE: &str = r#"
 html, body { margin: 0; padding: 0; scrollbar-width: none; -ms-overflow-style: none; }
-html::-webkit-scrollbar, body::-webkit-scrollbar, *::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }
+html::-webkit-scrollbar, body::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }
 .wrap { padding: 4px 2px 12px; font-family: var(--openidea-font-ui, system-ui, sans-serif); font-size: 13px; color: var(--openidea-fg); }
 .bar { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
-.bar .title { font-weight: 600; font-size: 0.9em; color: var(--openidea-fg-muted); margin-right: auto; }
 .btn { display: inline-flex; align-items: center; gap: 5px; background: transparent; border: 1px solid var(--openidea-border); color: var(--openidea-fg); border-radius: 6px; padding: 4px 10px; font: inherit; font-size: 0.9em; cursor: pointer; }
 .btn:hover { background: var(--openidea-bg-hover); }
+.btn:focus-visible, th:focus-visible, tr.row:focus-visible { outline: 1px solid var(--openidea-accent); outline-offset: -1px; }
 .filter-wrap { position: relative; }
 .menu { display: none; position: absolute; top: calc(100% + 4px); left: 0; z-index: 100; min-width: 150px; white-space: nowrap; background: var(--openidea-bg-elevated); border: 1px solid var(--openidea-border); border-radius: 8px; padding: 4px; box-shadow: 0 6px 20px rgba(0,0,0,.3); }
 .menu.open { display: block; }
@@ -22,46 +27,31 @@ html::-webkit-scrollbar, body::-webkit-scrollbar, *::-webkit-scrollbar { display
 table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 0.9em; }
 th, td { border-left: 1px solid var(--openidea-border); }
 th:first-child, td:first-child { border-left: none; }
-th { position: relative; text-align: center; font-weight: 600; color: var(--openidea-fg-muted); padding: 5px 6px; border-bottom: 1px solid var(--openidea-border); cursor: grab; user-select: none; white-space: nowrap; overflow: hidden; }
+th { position: relative; text-align: center; font-weight: 600; color: var(--openidea-fg-muted); padding: 5px 6px; border-bottom: 1px solid var(--openidea-border); cursor: grab; user-select: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 th:active { cursor: grabbing; }
+th:hover { color: var(--openidea-fg); }
+th[aria-sort="ascending"]::after { content: " \25B2"; font-size: 0.75em; }
+th[aria-sort="descending"]::after { content: " \25BC"; font-size: 0.75em; }
 th.dragging { opacity: .4; }
 th.drag-over { box-shadow: inset 3px 0 0 var(--openidea-accent); }
-th:hover { color: var(--openidea-fg); }
-.col-resize { position: absolute; top: 0; right: -3px; width: 7px; height: 100%; cursor: col-resize; z-index: 2; }
+.col-resize { position: absolute; top: 0; right: 0; width: 7px; height: 100%; cursor: col-resize; z-index: 2; }
 .col-resize:hover, .col-resize.active { background: var(--openidea-accent); opacity: .5; }
-td { padding: 5px 6px; border-bottom: 1px solid var(--openidea-border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 340px; }
+td { padding: 5px 6px; border-bottom: 1px solid var(--openidea-border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 tr.row { cursor: pointer; }
 tr.row:hover { background: var(--openidea-bg-hover); }
+tr.row:focus { background: var(--openidea-bg-hover); outline: none; }
 .tag { font-size: 0.85em; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--openidea-border); }
 .tag.resolved { color: var(--openidea-success); border-color: color-mix(in srgb, var(--openidea-success) 45%, transparent); background: color-mix(in srgb, var(--openidea-success) 12%, transparent); }
 .tag.outdated { color: var(--openidea-warning); border-color: color-mix(in srgb, var(--openidea-warning) 45%, transparent); background: color-mix(in srgb, var(--openidea-warning) 12%, transparent); }
-.empty { color: var(--openidea-fg-muted); padding: 24px 8px; text-align: center; }
+.empty { color: var(--openidea-fg-muted); padding: 24px 8px; text-align: center; white-space: normal; }
 .ver { margin-top: 10px; font-size: 0.75em; color: var(--openidea-fg-muted); opacity: .6; text-align: right; }
 "#;
 
 const SCRIPT: &str = r#"
 (function () {
-  var send = function (type, text) { openidea.postMessage(JSON.stringify({ type: type, text: text || "" })); };
-  var all = window.__COMMENTS__ || [];
-  var filter = "all";
-  var sortCol = null, sortDesc = false;
-  var setComments = function (cs) { all = cs || []; renderRows(); };
-  var setFilter = function (f) {
-    filter = f || "all";
-    var btn = document.querySelector('[data-filter="' + filter + '"]');
-    var label = document.getElementById("filter-label");
-    if (label) label.textContent = btn ? btn.textContent : "All";
-    Array.prototype.forEach.call(document.getElementById("menu").querySelectorAll("button"), function (x) {
-      x.classList.toggle("sel", x === btn);
-    });
-    renderRows();
-  };
-  var setSort = function (s) {
-    sortCol = s && typeof s.column === "number" ? s.column : null;
-    sortDesc = !!(s && s.descending);
-    renderRows();
-  };
-  // Column model — the single source of truth for order, title and width.
+  var send = function (msg) { openidea.postMessage(JSON.stringify(msg)); };
+  var state = window.__VIEW__ || { view: "list", rev: 0, rows: [], filter: "all", sort: null, layout: null, has_back: false };
+  // Column model — order, title and width. Persisted through SaveLayout.
   var cols = [
     { key: "body",       title: "Comment", pct: 0.36 },
     { key: "author",     title: "Author",  pct: 0.13 },
@@ -71,14 +61,17 @@ const SCRIPT: &str = r#"
     { key: "resolved",   title: "Status",  pct: 0.09 },
     { key: "replies",    title: "Replies", pct: 0.05 }
   ];
+  var filterLabels = { "all": "All", "unresolved": "Unresolved", "resolved": "Resolved", "not-outdated": "Not outdated" };
+  var suppressClick = false;
+  function suppressNextClick() {
+    suppressClick = true;
+    setTimeout(function () { suppressClick = false; }, 0);
+  }
   // Persisted column layout (order + widths) survives tab switches / reloads.
-  function applyLayout() {
-    var lay = window.__LAYOUT__;
+  function applyLayout(lay) {
     if (!lay || !Array.isArray(lay.order)) return;
-    var valid = {};
-    cols.forEach(function (c) { valid[c.key] = true; });
-    var byKey = {};
-    cols.forEach(function (c) { byKey[c.key] = c; });
+    var valid = {}, byKey = {};
+    cols.forEach(function (c) { valid[c.key] = true; byKey[c.key] = c; });
     var ordered = [];
     lay.order.forEach(function (k) { if (typeof k === "string" && valid[k] && byKey[k]) { ordered.push(byKey[k]); delete byKey[k]; } });
     Object.keys(byKey).forEach(function (k) { ordered.push(byKey[k]); });
@@ -92,7 +85,7 @@ const SCRIPT: &str = r#"
     var order = cols.map(function (c) { return c.key; });
     var widths = {};
     cols.forEach(function (c) { widths[c.key] = c.w; });
-    send("layout", JSON.stringify({ order: order, widths: widths }));
+    send({ type: "save-layout", layout: { order: order, widths: widths } });
   }
   function initWidths() {
     var table = document.querySelector("table");
@@ -104,13 +97,13 @@ const SCRIPT: &str = r#"
     var colEls = document.getElementById("cols").children;
     for (var i = 0; i < colEls.length; i++) colEls[i].style.width = cols[i].w + "px";
   }
-  // Fit a column to its widest cell (used on double-click of the resize grip).
+  // Fit a column to its widest cell (double-click on the resize grip).
   function fitColumn(i) {
     var rows = document.getElementById("rows").children;
     var max = 46;
     for (var r = 0; r < rows.length; r++) {
       var td = rows[r].children[i];
-      if (!td) continue;
+      if (!td || td.colSpan > 1) continue;
       var om = td.style.maxWidth, oo = td.style.overflow;
       td.style.maxWidth = "none"; td.style.overflow = "visible";
       var w = td.scrollWidth;
@@ -120,66 +113,63 @@ const SCRIPT: &str = r#"
     cols[i].w = Math.max(40, Math.min(max + 14, 700));
     applyWidths();
   }
-  function matches(c) {
-    // Resolved/unresolved only applies to inline (line) comments. General
-    // PR-conversation comments have no resolved state and are excluded.
-    if (filter === "unresolved") return !c.is_general && !c.resolved;
-    if (filter === "resolved") return !c.is_general && c.resolved;
-    if (filter === "not-outdated") return !c.is_general && !c.outdated;
-    return true;
-  }
-  function oneLine(s) { return (s || "").split(/\s+/).join(" ").trim(); }
-  function escHtml(s) { return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+  function escHtml(s) { return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
   function escAttr(s) { return escHtml(s).replace(/"/g,"&quot;"); }
-  function cell(c, key) {
-    var path = c.is_general ? "PR conversation" : c.path;
-    var line = c.is_general ? "" : c.line;
-    var iso = c.created_at || "";
-    var when = iso.length >= 19 ? iso.slice(5, 10) + " " + iso.slice(11, 19) : iso;
-    var tag = c.is_general ? '' :
-      ((c.resolved ? '<span class="tag resolved">resolved</span>' : '<span class="tag">open</span>') +
-       (c.outdated ? ' <span class="tag outdated">outdated</span>' : ''));
+  function whenText(iso) {
+    iso = iso || "";
+    return iso.length >= 19 ? iso.slice(5, 10) + " " + iso.slice(11, 19) : iso;
+  }
+  function cell(row, key) {
+    var path = row.is_general ? "PR conversation" : row.path;
+    var line = row.is_general ? "" : String(row.line);
+    var tag = row.is_general ? "" :
+      ((row.resolved ? '<span class="tag resolved">resolved</span>' : '<span class="tag">open</span>') +
+       (row.outdated ? ' <span class="tag outdated">outdated</span>' : ''));
     switch (key) {
-      case "body": return { h: escHtml(oneLine(c.body)), t: oneLine(c.body) };
-      case "author": return { h: escHtml(c.author), t: "" };
+      case "body": return { h: escHtml(row.body), t: row.body };
+      case "author": return { h: escHtml(row.author), t: "" };
       case "path": return { h: escHtml(path), t: path };
-      case "line": return { h: String(line), t: "" };
-      case "created_at": return { h: when, t: "" };
+      case "line": return { h: line, t: "" };
+      case "created_at": return { h: escHtml(whenText(row.created_at)), t: "" };
       case "resolved": return { h: tag, t: "" };
-      case "replies": return { h: String(c.replies ? c.replies.length : 0), t: "" };
+      case "replies": return { h: String(row.reply_count || 0), t: "" };
     }
     return { h: "", t: "" };
   }
-  function sortValue(c, key) {
-    if (key === "replies") return c.replies ? c.replies.length : 0;
-    if (key === "resolved") return c.is_general ? "" : (c.resolved ? "resolved" : "open");
-    return c[key];
-  }
   function renderRows() {
-    var rows = all.filter(matches);
-    if (sortCol) {
-      rows.sort(function (a, b) {
-        var x = sortValue(a, sortCol), y = sortValue(b, sortCol);
-        if (typeof x === "number" && typeof y === "number") return sortDesc ? y - x : x - y;
-        x = String(x); y = String(y);
-        return sortDesc ? (x < y ? 1 : x > y ? -1 : 0) : (x < y ? -1 : x > y ? 1 : 0);
-      });
-    }
+    var rows = state.rows || [];
     var body = document.getElementById("rows");
     if (!rows.length) {
-      body.innerHTML = '<tr><td colspan="' + cols.length + '" class="empty">No comments match this filter.</td></tr>';
+      var msg;
+      if (state.filter && state.filter !== "all") msg = "No comments match this filter.";
+      else if (state.has_back) msg = "No review comments for this file/line.";
+      else msg = "No review comments loaded.";
+      body.innerHTML = '<tr><td colspan="' + cols.length + '" class="empty">' + msg + '</td></tr>';
       return;
     }
-    body.innerHTML = rows.map(function (c) {
-      return '<tr class="row" data-id="' + c.comment_id + '">' + cols.map(function (col) {
-        var v = cell(c, col.key);
+    body.innerHTML = rows.map(function (row) {
+      return '<tr class="row" tabindex="0" data-id="' + row.id + '">' + cols.map(function (col) {
+        var v = cell(row, col.key);
         return '<td' + (v.t ? ' title="' + escAttr(v.t) + '"' : '') + '>' + v.h + '</td>';
       }).join("") + '</tr>';
     }).join("");
-    Array.prototype.forEach.call(body.querySelectorAll("tr.row"), function (tr) {
-      tr.addEventListener("click", function () { send("open", tr.getAttribute("data-id")); });
+  }
+  function renderFilter() {
+    var label = document.getElementById("filter-label");
+    if (label) label.textContent = filterLabels[state.filter] || "All";
+    Array.prototype.forEach.call(document.getElementById("menu").querySelectorAll("button"), function (b) {
+      b.classList.toggle("sel", b.getAttribute("data-filter") === state.filter);
     });
   }
+  function renderSort() {
+    var sort = state.sort || null;
+    Array.prototype.forEach.call(document.getElementById("head").children, function (th) {
+      var key = th.getAttribute("data-key");
+      if (sort && key === sort.key) th.setAttribute("aria-sort", sort.descending ? "descending" : "ascending");
+      else th.removeAttribute("aria-sort");
+    });
+  }
+  function render() { renderRows(); renderFilter(); renderSort(); }
   function renderHead() {
     var cg = document.getElementById("cols");
     var tr = document.getElementById("head");
@@ -188,6 +178,7 @@ const SCRIPT: &str = r#"
       var cel = document.createElement("col"); cg.appendChild(cel);
       var th = document.createElement("th");
       th.setAttribute("data-col", i);
+      th.setAttribute("data-key", col.key);
       th.textContent = col.title;
       // Resize grip on the right edge (does not reorder or sort).
       var grip = document.createElement("div");
@@ -200,21 +191,17 @@ const SCRIPT: &str = r#"
         function up() {
           // The post-drag click may target the th even though mousedown was on
           // the grip (pointer left the 7px strip) — suppress that sort click.
-          suppressClick = moved;
+          if (moved) { suppressNextClick(); saveLayout(); }
           grip.classList.remove("active");
-          if (moved) saveLayout();
           document.removeEventListener("mousemove", move);
           document.removeEventListener("mouseup", up);
         }
         document.addEventListener("mousemove", move);
         document.addEventListener("mouseup", up);
       });
-      // A click on the grip must never reach the header's sort handler.
       grip.addEventListener("click", function (e) { e.stopPropagation(); });
-      // Double-click the grip to auto-fit the column to its content.
       grip.addEventListener("dblclick", function (e) { e.preventDefault(); e.stopPropagation(); fitColumn(i); saveLayout(); });
       th.appendChild(grip);
-      var suppressClick = false;
       // Drag the column header itself to reorder columns.
       th.addEventListener("mousedown", function (e) {
         if (e.target === grip) return;
@@ -234,12 +221,12 @@ const SCRIPT: &str = r#"
             });
           }
         }
-        function up(ev) {
+        function up() {
           document.removeEventListener("mousemove", move);
           document.removeEventListener("mouseup", up);
           th.classList.remove("dragging");
           if (!moved) return;
-          suppressClick = true;
+          suppressNextClick();
           var ths = document.getElementById("head").children;
           var target = -1;
           for (var j = 0; j < ths.length; j++) {
@@ -247,8 +234,11 @@ const SCRIPT: &str = r#"
           }
           Array.prototype.forEach.call(ths, function (o) { o.classList.remove("drag-over"); });
           if (target >= 0 && target !== i) {
+            // Dropping on the neighbour's left half inserts before it; the
+            // dragged column is removed first, so indices past it shift by one.
+            var at = target > i ? target - 1 : target;
             var moving = cols.splice(i, 1)[0];
-            cols.splice(target, 0, moving);
+            cols.splice(at, 0, moving);
             renderHead();
             renderRows();
             saveLayout();
@@ -257,92 +247,81 @@ const SCRIPT: &str = r#"
         document.addEventListener("mousemove", move);
         document.addEventListener("mouseup", up);
       });
-      // Click (no drag) sorts rows by this column.
+      // Click (no drag) asks the host to sort rows by this column.
       th.addEventListener("click", function () {
         if (suppressClick) { suppressClick = false; return; }
-        if (sortCol === col.key) sortDesc = !sortDesc; else { sortCol = col.key; sortDesc = false; }
-        renderRows();
+        var cur = state.sort;
+        var desc = cur && cur.key === col.key ? !cur.descending : false;
+        send({ type: "set-sort", key: col.key, descending: desc });
       });
       tr.appendChild(th);
     });
     applyWidths();
+    renderSort();
   }
-  var fw = document.getElementById("filter-wrap");
   var menu = document.getElementById("menu");
-  document.getElementById("filter-btn").addEventListener("click", function (e) { e.stopPropagation(); menu.classList.toggle("open"); });
+  var filterBtn = document.getElementById("filter-btn");
+  filterBtn.addEventListener("click", function (e) {
+    e.stopPropagation();
+    var open = menu.classList.toggle("open");
+    filterBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  });
   Array.prototype.forEach.call(menu.querySelectorAll("button"), function (b) {
     b.addEventListener("click", function () {
-      filter = b.getAttribute("data-filter");
-      document.getElementById("filter-label").textContent = b.textContent;
-      Array.prototype.forEach.call(menu.querySelectorAll("button"), function (x) { x.classList.remove("sel"); });
-      b.classList.add("sel");
       menu.classList.remove("open");
-      setFilter(filter);
-      send("filter", filter);
+      filterBtn.setAttribute("aria-expanded", "false");
+      send({ type: "set-filter", filter: b.getAttribute("data-filter") });
     });
   });
-  document.addEventListener("click", function () { menu.classList.remove("open"); });
-  applyLayout();
+  document.addEventListener("click", function () {
+    menu.classList.remove("open");
+    filterBtn.setAttribute("aria-expanded", "false");
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") {
+      menu.classList.remove("open");
+      filterBtn.setAttribute("aria-expanded", "false");
+    }
+  });
+  document.getElementById("reload").addEventListener("click", function () { send({ type: "reload" }); });
+  var back = document.getElementById("back");
+  if (back) back.addEventListener("click", function () { send({ type: "back" }); });
+  var rowsBody = document.getElementById("rows");
+  rowsBody.addEventListener("click", function (e) {
+    var tr = e.target && e.target.closest ? e.target.closest("tr.row") : null;
+    if (tr) send({ type: "open", id: Number(tr.getAttribute("data-id")) });
+  });
+  rowsBody.addEventListener("keydown", function (e) {
+    if (e.key !== "Enter") return;
+    var tr = e.target && e.target.closest ? e.target.closest("tr.row") : null;
+    if (tr) { e.preventDefault(); send({ type: "open", id: Number(tr.getAttribute("data-id")) }); }
+  });
+  applyLayout(state.layout);
   initWidths();
   renderHead();
-  document.getElementById("reload").addEventListener("click", function () { send("reload"); });
-  var back = document.getElementById("back");
-  if (back) back.addEventListener("click", function () { send("back"); });
-  renderRows();
-  // Diagnostic: report the real scroll metrics so we can tell whether the
-  // visible scrollbar belongs to this iframe document or the host container.
-  (function () {
-    var v = document.querySelector(".ver");
-    if (!v) return;
-    var se = document.scrollingElement || document.documentElement;
-    v.textContent = v.textContent + " | doc=" + se.scrollHeight + " view=" + window.innerHeight +
-      " body=" + document.body.scrollHeight;
-  })();
-  var isList = !!document.getElementById("rows");
-  if (isList) {
-    openidea.onMessage(function (text) {
-      try {
-        var m = JSON.parse(text);
-        if (m.type === "list-comments") setComments(m.comments);
-        if (m.type === "list-filter") setFilter(m.filter);
-        if (m.type === "list-sort") setSort(m.sort);
-        if (m.type === "list-layout") {
-          window.__LAYOUT__ = m.layout;
-          applyLayout(); renderHead(); renderRows();
-        }
-        if (m.type === "status" && document.getElementById("filter-btn")) {
-          var label = document.getElementById("filter-label");
-          if (label) label.setAttribute("title", m.text || "");
-        }
-      } catch (e) {}
-    });
-  }
+  render();
+  openidea.onMessage(function (text) {
+    try {
+      var m = JSON.parse(text);
+      if (!m || m.view !== "list" || typeof m.rev !== "number" || m.rev <= state.rev) return;
+      state = m;
+      render();
+    } catch (e) {}
+  });
 })();
 "#;
 
-/// Build the comment-list document. `comments_json` is a JSON array of Comment
-/// objects; `title` is the context label (e.g. "All review comments").
-/// JSON safe to embed inside an inline `<script>`: escaping `<` (as `\u003c`)
-/// and the JS line separators keeps a review body containing `</script>` from
-/// terminating the script block or injecting code through the frame bridge.
-pub(crate) fn json_for_script(json: &str) -> String {
-    let mut out = String::with_capacity(json.len());
-    for c in json.chars() {
-        match c {
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-pub fn list_html(comments_json: &str, _title: &str, has_back: bool, layout_json: &str, show_version: bool) -> String {
-    let back = if has_back {
+/// Build the comment-list document from a [`ListSnapshot`].
+pub fn list_html(snapshot: &ListSnapshot) -> String {
+    let back = if snapshot.has_back {
         "<button id=\"back\" class=\"btn\" title=\"All comments\">← All</button>".to_owned()
+    } else {
+        String::new()
+    };
+    let snapshot_json =
+        serde_json::to_string(&ViewSnapshot::List(snapshot.clone())).unwrap_or_else(|_| "{}".into());
+    let ver_html = if snapshot.show_version {
+        format!("<div class=\"ver\">PR Review Lens v{}</div>", env!("CARGO_PKG_VERSION"))
     } else {
         String::new()
     };
@@ -352,8 +331,8 @@ pub fn list_html(comments_json: &str, _title: &str, has_back: bool, layout_json:
            <div class=\"bar\">\
              {back}\
              <div class=\"filter-wrap\" id=\"filter-wrap\">\
-               <button id=\"filter-btn\" class=\"btn\">Filter: <span id=\"filter-label\">All</span> ▾</button>\
-               <div id=\"menu\" class=\"menu\">\
+               <button id=\"filter-btn\" class=\"btn\" aria-haspopup=\"true\" aria-expanded=\"false\">Filter: <span id=\"filter-label\">All</span> ▾</button>\
+               <div id=\"menu\" class=\"menu\" role=\"menu\">\
                  <button data-filter=\"all\" class=\"sel\">All</button>\
                  <button data-filter=\"unresolved\">Unresolved</button>\
                  <button data-filter=\"resolved\">Resolved</button>\
@@ -365,25 +344,20 @@ pub fn list_html(comments_json: &str, _title: &str, has_back: bool, layout_json:
            <table><colgroup id=\"cols\"></colgroup><thead><tr id=\"head\"></tr></thead><tbody id=\"rows\"></tbody></table>\
          {ver_html}\
          </div>\
-         <script>window.__LAYOUT__ = {layout_js};</script>\
-         <script>window.__COMMENTS__ = {comments_js};</script>\
+         <script>window.__VIEW__ = {snapshot_js};</script>\
          <script>{SCRIPT}</script>",
         STYLE = STYLE,
         SCRIPT = SCRIPT,
         back = back,
-        comments_js = json_for_script(comments_json),
-        layout_js = json_for_script(&layout_json),
-        ver_html = if show_version {
-            format!("<div class=\"ver\">PR Review Lens v{}</div>", env!("CARGO_PKG_VERSION"))
-        } else {
-            String::new()
-        },
+        snapshot_js = json_for_script(&snapshot_json),
+        ver_html = ver_html,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::views::json_for_script;
 
     #[test]
     fn json_for_script_escapes_script_breakout() {
@@ -403,12 +377,33 @@ mod tests {
     }
 
     #[test]
-    fn list_html_embeds_escaped_comment_json() {
-        let comments = r#"[{"body":"hi</script><script>evil()</script>"}]"#;
-        let html = list_html(comments, "t", false, "{}", false);
-        // The only `</script>` tokens are the three real closing tags.
-        assert_eq!(html.matches("</script>").count(), 3, "unexpected script close count");
+    fn list_html_embeds_escaped_snapshot_json() {
+        let snap = ListSnapshot {
+            rev: 1,
+            title: "All review comments".into(),
+            has_back: false,
+            filter: crate::views::ListFilter::All,
+            sort: None,
+            layout: serde_json::json!({ "order": [], "widths": {} }),
+            rows: vec![crate::views::ListRow {
+                id: 7,
+                path: "a.rs".into(),
+                line: 3,
+                author: "alice".into(),
+                body: "hi</script><script>evil()</script>".into(),
+                created_at: String::new(),
+                resolved: false,
+                outdated: false,
+                is_general: false,
+                reply_count: 0,
+            }],
+            show_version: false,
+        };
+        let html = list_html(&snap);
+        // The only `</script>` tokens are the two real closing tags.
+        assert_eq!(html.matches("</script>").count(), 2, "unexpected script close count");
         assert!(!html.contains("<script>evil()"), "injected script survived");
         assert!(html.contains("\\u003c/script\\u003e"), "comment body not escaped");
+        assert!(html.contains("window.__VIEW__ = "), "snapshot not embedded");
     }
 }

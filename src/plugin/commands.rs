@@ -6,8 +6,11 @@ impl Plugin for PrReviewLens {
         self.ensure_view_scope();
         match id {
             "reload" => {
-                self.reset_view_context();
+                self.reset_scope();
                 let result = self.load();
+                if result.is_ok() {
+                    self.ui.error = None;
+                }
                 self.invalidate_gutter_cache();
                 host::refresh_view("comments");
                 result.map(Some)
@@ -24,54 +27,44 @@ impl Plugin for PrReviewLens {
             "load-replies" => {
                 // Explicit command only: v4 discussions pagination is slow and
                 // must never run on the event/startup path (5s deadline).
-                let state = load_state();
-                let source = state.source.clone().ok_or_else(|| Error::Invalid("no source repository".into()))?;
+                let (source, pr) = {
+                    let meta = self.store.meta();
+                    let source = meta.source.clone().ok_or_else(|| Error::Invalid("no source repository".into()))?;
+                    let pr = meta.pr.ok_or_else(|| Error::Invalid("no PR".into()))?;
+                    (source, pr)
+                };
                 if source.host != Host::GitCode {
                     return Err(Error::Invalid("load-replies is only supported for GitCode".into()));
                 }
-                let pr = state.pr.ok_or_else(|| Error::Invalid("no PR".into()))?;
-                let mut comments: Vec<Comment> =
-                    state.comments.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
-                let (replies, visited, error) = self.gitcode_replies(&source, pr, &comments, true);
+                let comments = self.store.comments().to_vec();
+                let (replies, visited, error) = self.gitcode_replies(&source, pr, &comments, None);
                 // Fetch the current user's login so locally-appended replies
                 // show the real GitCode name instead of "you". Best-effort.
-                let me = if source.host == Host::GitCode {
-                    let url = format!("{}/user", source.host.api_base());
-                    api_get(&url, source.url_token.as_deref(), &source)
-                        .ok()
-                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                        .and_then(|v| v.get("login").and_then(|s| s.as_str()).map(str::to_owned))
-                } else {
-                    None
-                };
+                let me = crate::api::gitcode_login(&source);
                 let mut n = 0;
-                for c in &mut comments {
-                    if visited.contains(&c.comment_id) {
-                        c.replies = replies.get(&c.comment_id).cloned().unwrap_or_default();
-                        n += 1;
+                self.store.update_comments(|comments| {
+                    for c in comments.iter_mut() {
+                        if visited.contains(&c.comment_id) {
+                            c.replies = replies.get(&c.comment_id).cloned().unwrap_or_default();
+                            n += 1;
+                        }
                     }
-                }
-                save_state(&SavedState {
-                    comments: serde_json::to_string(&comments).ok(),
-                    me: me.or_else(|| state.me.clone()),
-                    ..state
                 });
+                if let Some(me) = me {
+                    self.store.update_meta(|m| m.me = Some(me));
+                }
                 self.invalidate_gutter_cache();
                 // Patch any already-open frame in place: the list's reply
-                // counts and the detail thread's reply cards. Without this the
-                // command updated storage while the panel kept showing the old
-                // reply-less thread.
-                self.push_list_comments();
-                if self.showing_comment.is_some() {
-                    self.push_detail(None);
-                }
+                // counts and the detail thread's reply cards.
+                self.sync();
                 match error {
                     Some(e) => Ok(Some(format!("Loaded replies for {n} comment(s); stopped early: {e}"))),
                     None => Ok(Some(format!("Loaded replies for {n} comment(s)."))),
                 }
             }
             "set-source" => {
-                let current = load_state().source.map(|s| format!("{}/{}", s.owner, s.repo)).unwrap_or_default();
+                let current =
+                    self.store.meta().source.as_ref().map(|s| format!("{}/{}", s.owner, s.repo)).unwrap_or_default();
                 let entered = host::input(
                     "Source repo or PR URL\n(e.g. https://github.com/o/r/pull/123)",
                     Some(&current),
@@ -90,20 +83,27 @@ impl Plugin for PrReviewLens {
                 if let Some(tok) = saved.url_token.take() {
                     let _ = host::secret_set(info.host.secret(), &tok);
                 }
-                save_state(&SavedState {
+                // A pinned source survives checkouts and overrides the git
+                // remote until the user clears or sets another one.
+                self.store.clear();
+                self.store.set_meta(Meta {
                     source: Some(saved),
+                    source_pinned: true,
                     forced_pr: pr,
-                    branch: host::invoking_project()
-                        .and_then(|p| p.vcs_repository_at(".").ok().flatten())
-                        .and_then(|r| r.branch),
-                    ..SavedState::default()
+                    branch: current_branch(),
+                    ..Meta::default()
                 });
                 self.reset_view_context();
-                // Load with the newly pinned source.
-                let result = self.load()?;
+                self.ui.error = None;
+                // Load with the newly pinned source. Even when the load fails,
+                // rebuild the view so the old project's comments are gone.
+                let result = self.load();
                 self.invalidate_gutter_cache();
                 host::refresh_view("comments");
-                Ok(Some(format!("Source set to {label}. {result}")))
+                match result {
+                    Ok(msg) => Ok(Some(format!("Source set to {label}. {msg}"))),
+                    Err(e) => Err(e),
+                }
             }
             "add-comment" => {
                 // The gutter button passes its (stable) PR-head line as an
@@ -124,30 +124,32 @@ impl Plugin for PrReviewLens {
                     (if p.is_empty() { None } else { Some(p) }, ln)
                 } else {
                     let p = _ctx.editor().map(|e| e.path()).unwrap_or_default();
-                    let ln = _ctx.editor().and_then(|e| e.selections().ok())
+                    let ln = _ctx
+                        .editor()
+                        .and_then(|e| e.selections().ok())
                         .and_then(|s| s.first().map(|r| r.start.line + 1));
                     (if p.is_empty() { None } else { Some(p) }, ln)
                 };
                 // Leaving detail mode: a gutter click must always show the
                 // comments for that line, not stay stuck on the old detail.
                 self.select_comment(None);
-                self.showing_path = path;
-                self.showing_line = line;
+                self.ui.scope = path.map(|path| Scope { path, line });
                 // A gutter click with exactly one comment on the line: go
                 // straight into its detail view instead of a one-row list.
-                if _arg.is_some() {
-                    if let (Some(p), Some(l)) = (self.showing_path.clone(), self.showing_line) {
-                        let state = load_state();
-                        let all: Vec<Comment> = state.comments.as_deref()
-                            .and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
-                        let on_line: Vec<&Comment> = all.iter()
-                            .filter(|c| same_file(&c.path, &p) && c.line == l)
-                            .collect();
-                        if on_line.len() == 1 {
-                            self.select_comment(Some(on_line[0].comment_id));
-                        }
-                        let _ = host::open_location(&p, l.saturating_sub(1), 0);
+                if _arg.is_some()
+                    && let Some(scope) = self.ui.scope.clone()
+                    && let Some(l) = scope.line
+                {
+                    let single = {
+                        let all = self.store.comments();
+                        let on_line: Vec<&Comment> =
+                            all.iter().filter(|c| same_file(&c.path, &scope.path) && c.line == l).collect();
+                        (on_line.len() == 1).then(|| on_line[0].comment_id)
+                    };
+                    if let Some(id) = single {
+                        self.select_comment(Some(id));
                     }
+                    let _ = host::open_location(&scope.path, l.saturating_sub(1), 0);
                 }
                 host::refresh_view("comments");
                 host::reveal_view("comments")?;
@@ -161,34 +163,36 @@ impl Plugin for PrReviewLens {
         self.ensure_view_scope();
         // Every plugin entry point (events AND commands) shares the same 5s
         // wasm deadline — long loads use host::begin_task to extend it. Never
-        // do network I/O here: events get no task renewal. IDE restores several
-        // editor tabs at once → many FileOpened events in one batch; only the
-        // last path matters (each apply_cached writes decorations over IPC).
-        // Caches are keyed per project root now (see state_key), so switching
-        // projects reads that project's own persisted cache — no invalidation
-        // needed here. A stale showing_comment is cleared by render() when the
-        // new project's comment list no longer contains it.
+        // do network I/O here except through load(), which opens its own task.
+        // IDE restores several editor tabs at once → many FileOpened events in
+        // one batch; only the last path matters (each apply_cached writes
+        // decorations over IPC). Caches are keyed per project scope, so
+        // switching projects reads that project's own persisted cache.
         // A checkout (branch switch) must reload the PR's comments for the
         // new branch. `vcs-changed` covers commit/checkout/fetch; compare the
         // branch first so ordinary commits don't trigger a needless refetch.
-        // load() opens its own task, so network I/O here stays within budget.
         let vcs_event = events.iter().any(|e| match e {
             Event::VcsChanged(_) => true,
             Event::Other { kind, .. } => kind == "vcs-changed",
             _ => false,
         });
-        if vcs_event && crate::state::auto_reload_needed() {
-            match self.load() {
-                Ok(_) => {}
-                Err(e) => host::notify(
-                    openidea_plugin::NotificationLevel::Error,
-                    "PR Review Lens",
-                    &format!("Could not reload comments for this branch: {e}"),
-                ),
+        if vcs_event {
+            let meta = self.store.meta().clone();
+            if crate::state::auto_reload_needed(&meta) {
+                let ok = match self.load() {
+                    Ok(_) => true,
+                    Err(e) => {
+                        super::notify_error(&format!("Could not reload comments for this branch: {e}"));
+                        false
+                    }
+                };
+                if ok {
+                    self.ui.error = None;
+                }
+                self.invalidate_gutter_cache();
+                self.reset_scope();
+                host::refresh_view("comments");
             }
-            self.invalidate_gutter_cache();
-            self.reset_view_context();
-            host::refresh_view("comments");
         }
         let last = events.iter().rev().find_map(|e| match e {
             Event::FileOpened(path) | Event::EditorFocused(Some(path)) => Some(path.as_str()),
@@ -199,4 +203,3 @@ impl Plugin for PrReviewLens {
         }
     }
 }
-

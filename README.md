@@ -1,6 +1,6 @@
 # PR Review Lens
 
-Clone 一个 PR 分支后，把托管平台上**针对某一行的 review 评论**贴回编辑器：行尾 `💬 @作者 · N comments`，hover 是 Markdown 卡片（作者、正文、原评论链接）。打开文件/编辑器聚焦时从缓存重贴，不重复打网络。
+Clone 一个 PR 分支后，把托管平台上**针对某一行的 review 评论**贴回编辑器：评论所在行有 gutter 图标（可选行尾 `💬 @作者 · N comments`），hover 是 Markdown 卡片（作者、正文、原评论链接）；右侧 **Review Comments** 面板提供可过滤、排序、拖动列宽/列序的评论列表，以及单个评论线程的详情（回复、编辑、resolve、右侧导航尺）。打开文件/编辑器聚焦时从缓存重贴，不重复打网络。
 
 **同时支持 GitHub 和 GitCode**——后端按 git remote 的 host 自动选。
 
@@ -53,7 +53,7 @@ https://github.com/l0ng-ai/openidea                    # 纯仓库（PR 仍按�
 
 clone / checkout PR 分支 → `vcs-changed` 事件触发自动加载；或运行命令 **PR Review Lens: Reload comments for this PR**。打开评论所在文件会自动贴。
 
-列表/详情面板通过 `openidea.postMessage` 做**局部更新**：Reload、排序、过滤、回复、编辑、resolve 都只 patch 已打开的 iframe，不再重建整份 HTML；只有列表 ↔ 详情切换、分支切换会重建面板结构。
+列表/详情面板采用 **typed snapshot 协议**：Rust 是视图状态的唯一所有者（当前列表/详情、过滤、排序、选中评论、错误与一次性的草稿清除标志），iframe 只渲染最新快照，并把用户操作编码成类型化消息（`open` / `back` / `reload` / `set-filter` / `set-sort` / `save-layout` / `reply` / `edit` / `set-resolved` / `goto-line` / `open-url` / `open-external`）回传。每条快照带单调递增的 `rev`，详情快照还带 `comment_id`，iframe 会丢弃过期或目标不符的快照，因此旧面板永远不会误操作已切换的评论。Reload、排序、过滤、回复、编辑、resolve 都只向已打开的 iframe 推送新快照，不再重建整份 HTML；只有列表 ↔ 详情切换、分支切换会重建面板结构。持久化按项目 scope 拆成 `meta` / `comments` / `diff` 三个 key，旧版合并 `state` 数据首次访问时自动迁移一次后删除。
 
 ### 在 PR 改动行上直接评论
 
@@ -65,7 +65,7 @@ clone / checkout PR 分支 → `vcs-changed` 事件触发自动加载；或运�
 - 发布用与读取评论相同的 token 策略；GitHub PAT 需要该仓库的写权限（公开仓库也要 `public_repo` 及以上），匿名/只读 token 会被平台拒绝。
 - GitCode 的创建接口把 `position` 作为代码行号；目前按 PR head 的绝对新侧行号提交。
 
-命令：Reload / Clear / Set token / Set source repo / PR URL…、Load review replies (GitCode)、Show comments on this line、Add review comment on this line。设置：Show resolved comments（仅控制行尾标记；列表用面板自己的 Filter）、Max comments per file、Refresh replies on reload（GitCode，默认开：Reload 时从 v4 discussions 拉取评论回复并随评论缓存；关闭后 Reload 只保留缓存回复，可用 Load review replies 命令按需刷新，刷新后会就地 patch 已打开的列表/详情面板）。
+命令：Reload / Clear / Set token / Set source repo / PR URL…、Load review replies (GitCode)、Show comments on this line、Add review comment on this line。设置：Inline line-end markers（行尾 💬，默认关）、Show resolved comments（是否在行尾标记、gutter 和计数里包含已 resolve 的评论；列表用面板自己的 Filter）、Max comments per file、Refresh replies on reload（GitCode，默认开：Reload 时从 v4 discussions 拉取评论回复并随评论缓存；关闭后 Reload 只保留缓存回复，可用 Load review replies 命令按需刷新，刷新后会就地更新已打开的列表/详情面板）、Show comment ruler（详情面板右侧导航条，默认关）、Show plugin version（面板显示版本号，默认关）。
 
 ## 限制（说实话）
 
@@ -84,15 +84,15 @@ clone / checkout PR 分支 → `vcs-changed` 事件触发自动加载；或运�
 - `model/`：数据类型、remote/branch 解析、GitHub/GitCode payload 解析
 - `api/`：HTTP 与 PR 解析
 - `diff/`：PR head diff 解析与改动行缓存
-- `state/`：storage key、缓存状态、设置读取
-- `views/`：沙箱 HTML 列表/详情文档和局部 patch 协议
+- `state/`：分 key 持久化（`meta`/`comments`/`diff` + 旧数据迁移）、会话级 `Store`、Rust 持有的视图状态 `UiState`、布局与设置读取
+- `views/`：沙箱 HTML 列表/详情文档和 typed snapshot 协议（`ViewSnapshot` / `ViewMessage`）
 - `plugin/`：host 入口，按 trait 再分成 `commands` / `language_features` / `views`
 
 ## 验证
 
 ```sh
-cargo test --manifest-path Cargo.toml    # 55 passed
+cargo test --manifest-path Cargo.toml    # 73 passed
 cargo build --target wasm32-wasip2 --release
 ```
 
-单测覆盖：分支解析、remote 解析（含 ssh:// 与 URL token）、源 URL/PR 链接解析、PR 反查（候选 head owner、编码 `head=` 探针、分页回退与跨响应 open 优先、取消/请求上限、空分支与错误提示、PR-less 分支自动重试抑制、GitCode 单请求兼容）、GitHub 评论解析、GitCode 评论解析（含对象型 diff_file）、GitCode 回复拉取（默认开启、v4 discussions `end_id`/`end_system_id` 游标翻页、系统 note 过滤、`load-replies` 就地 patch 已打开详情/列表）、Markdown hover、同行多评论合并、unified diff / GitCode patch 的改动行解析、PR head SHA 解析、两平台新建评论 payload、HTML 局部更新协议（无 iframe 重建、detail 数据注入与 JSON 转义）。
+单测覆盖：分支解析、remote 解析（含 ssh:// 与 URL token）、源 URL/PR 链接解析、PR 反查（候选 head owner、编码 `head=` 探针、分页回退与跨响应 open 优先、取消/请求上限、空分支与错误提示、PR-less 分支自动重试抑制、GitCode 单请求兼容）、GitHub 评论解析、GitCode 评论解析（含对象型 diff_file）、GitCode 回复拉取（默认开启、v4 discussions `end_id`/`end_system_id` 游标翻页、系统 note 过滤、`load-replies` 就地更新已打开详情/列表）、Markdown hover 与正文渲染（单次转义、标题/列表/引用/代码块/表格行）、同行多评论合并、unified diff / GitCode patch 的改动行解析、PR head SHA 解析、两平台新建评论 payload、持久化（`meta`/`comments`/`diff` 拆分读写、旧 `state` 迁移一次并删除、`clear` 清空、pinned vs 推断 source 在 remote 变化时的行为）、分支切换先清缓存再加载（失败也不留旧评论/装饰）、部分失败时缓存/装饰/计数一致、列表过滤排序（Rust 侧）、typed snapshot 协议（无 iframe 重建、`rev` 单调、详情目标校验、列表↔详情切换重建文档、回复/编辑/resolve 的 store 更新与草稿清除、失败不翻转状态、JSON 转义）。
