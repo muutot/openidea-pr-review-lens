@@ -9,7 +9,7 @@ impl Plugin for PrReviewLens {
                 self.reset_scope();
                 let result = self.load();
                 if result.is_ok() {
-                    self.ui.error = None;
+                    self.clear_error();
                 }
                 self.invalidate_gutter_cache();
                 host::refresh_view("comments");
@@ -54,6 +54,7 @@ impl Plugin for PrReviewLens {
                     self.store.update_meta(|m| m.me = Some(me));
                 }
                 self.invalidate_gutter_cache();
+                self.clear_error();
                 // Patch any already-open frame in place: the list's reply
                 // counts and the detail thread's reply cards.
                 self.sync();
@@ -85,7 +86,7 @@ impl Plugin for PrReviewLens {
                 }
                 // A pinned source survives checkouts and overrides the git
                 // remote until the user clears or sets another one.
-                self.store.clear();
+                self.clear();
                 self.store.set_meta(Meta {
                     source: Some(saved),
                     source_pinned: true,
@@ -94,7 +95,7 @@ impl Plugin for PrReviewLens {
                     ..Meta::default()
                 });
                 self.reset_view_context();
-                self.ui.error = None;
+                self.clear_error();
                 // Load with the newly pinned source. Even when the load fails,
                 // rebuild the view so the old project's comments are gone.
                 let result = self.load();
@@ -140,10 +141,14 @@ impl Plugin for PrReviewLens {
                     && let Some(scope) = self.ui.scope.clone()
                     && let Some(l) = scope.line
                 {
+                    let show_resolved = bool_setting("showResolved", true);
                     let single = {
                         let all = self.store.comments();
-                        let on_line: Vec<&Comment> =
-                            all.iter().filter(|c| same_file(&c.path, &scope.path) && c.line == l).collect();
+                        let on_line: Vec<&Comment> = all
+                            .iter()
+                            .filter(|c| same_file(&c.path, &scope.path) && c.line == l)
+                            .filter(|c| show_resolved || !c.resolved)
+                            .collect();
                         (on_line.len() == 1).then(|| on_line[0].comment_id)
                     };
                     if let Some(id) = single {
@@ -177,7 +182,15 @@ impl Plugin for PrReviewLens {
             _ => false,
         });
         if vcs_event {
-            let meta = self.store.meta().clone();
+            let mut meta = self.store.meta().clone();
+            // Suppression only applies while the failed branch stays checked
+            // out; leaving it (another branch or detached HEAD) clears the
+            // record so returning to it later retries automatically.
+            let current = current_branch().unwrap_or_default();
+            if meta.failed_branch.as_deref().is_some_and(|b| b != current.as_str()) {
+                self.store.update_meta(|m| m.failed_branch = None);
+                meta.failed_branch = None;
+            }
             if crate::state::auto_reload_needed(&meta) {
                 let ok = match self.load() {
                     Ok(_) => true,
@@ -187,9 +200,18 @@ impl Plugin for PrReviewLens {
                     }
                 };
                 if ok {
-                    self.ui.error = None;
+                    self.clear_error();
                 }
                 self.invalidate_gutter_cache();
+                self.reset_scope();
+                host::refresh_view("comments");
+            } else if crate::state::branch_changed_since_cache() {
+                // Detached HEAD (or any branch mismatch the auto loader skips):
+                // drop the previous branch's cache, markers and view state
+                // without touching the network, so stale comments and gutter
+                // actions cannot linger on the new checkout.
+                let branch = current_branch().unwrap_or_default();
+                self.drop_stale_branch(&branch);
                 self.reset_scope();
                 host::refresh_view("comments");
             }

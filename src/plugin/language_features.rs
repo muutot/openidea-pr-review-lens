@@ -8,15 +8,28 @@ impl LanguageFeatures for PrReviewLens {
         // version. Mutating commands invalidate this cache; for unchanged
         // documents we can return without touching storage at all.
         self.ensure_view_scope();
-        if let Some(actions) = self.gutter_docs.get(&doc.path) {
+        // Never offer actions for the previous branch's cached comments/diff
+        // while the checkout differs (detached HEAD or a skipped reload).
+        let branch = current_branch().unwrap_or_default();
+        if self.store.meta().branch.as_deref().is_some_and(|b| b != branch.as_str()) {
+            return Vec::new();
+        }
+        let show_resolved = bool_setting("showResolved", true);
+        // The setting is live (no view re-render on change), so include it in
+        // the cache key.
+        let cache_key = format!("{show_resolved}:{}", doc.path);
+        if let Some(actions) = self.gutter_docs.get(&cache_key) {
             return actions.clone();
         }
         let mut actions = Vec::new();
         // Review comments use repo-relative paths; `doc.path` may be absolute.
         let lines: Vec<u32> = {
             let comments = self.store.comments();
-            let mut lines: Vec<u32> =
-                comments.iter().filter(|c| same_file(&c.path, &doc.path)).map(|c| c.line).collect();
+            let mut lines: Vec<u32> = comments
+                .iter()
+                .filter(|c| same_file(&c.path, &doc.path) && (show_resolved || !c.resolved))
+                .map(|c| c.line)
+                .collect();
             lines.sort_unstable();
             lines.dedup();
             lines
@@ -64,7 +77,7 @@ impl LanguageFeatures for PrReviewLens {
             command: "add-comment".into(),
             argument: Some(line.to_string()),
         }));
-        self.gutter_docs.insert(doc.path.clone(), actions.clone());
+        self.gutter_docs.insert(cache_key, actions.clone());
         actions
     }
 }

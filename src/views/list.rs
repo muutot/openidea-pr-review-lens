@@ -44,7 +44,8 @@ tr.row:focus { background: var(--openidea-bg-hover); outline: none; }
 .tag.resolved { color: var(--openidea-success); border-color: color-mix(in srgb, var(--openidea-success) 45%, transparent); background: color-mix(in srgb, var(--openidea-success) 12%, transparent); }
 .tag.outdated { color: var(--openidea-warning); border-color: color-mix(in srgb, var(--openidea-warning) 45%, transparent); background: color-mix(in srgb, var(--openidea-warning) 12%, transparent); }
 .empty { color: var(--openidea-fg-muted); padding: 24px 8px; text-align: center; white-space: normal; }
-.ver { margin-top: 10px; font-size: 0.75em; color: var(--openidea-fg-muted); opacity: .6; text-align: right; }
+.ver { display: none; margin-top: 10px; font-size: 0.75em; color: var(--openidea-fg-muted); opacity: .6; text-align: right; }
+.ver.on { display: block; }
 "#;
 
 const SCRIPT: &str = r#"
@@ -169,7 +170,11 @@ const SCRIPT: &str = r#"
       else th.removeAttribute("aria-sort");
     });
   }
-  function render() { renderRows(); renderFilter(); renderSort(); }
+  function renderVersion() {
+    var ver = document.querySelector(".ver");
+    if (ver) ver.classList.toggle("on", !!state.show_version);
+  }
+  function render() { renderRows(); renderFilter(); renderSort(); renderVersion(); }
   function renderHead() {
     var cg = document.getElementById("cols");
     var tr = document.getElementById("head");
@@ -179,6 +184,7 @@ const SCRIPT: &str = r#"
       var th = document.createElement("th");
       th.setAttribute("data-col", i);
       th.setAttribute("data-key", col.key);
+      th.setAttribute("tabindex", "0");
       th.textContent = col.title;
       // Resize grip on the right edge (does not reorder or sort).
       var grip = document.createElement("div");
@@ -234,11 +240,11 @@ const SCRIPT: &str = r#"
           }
           Array.prototype.forEach.call(ths, function (o) { o.classList.remove("drag-over"); });
           if (target >= 0 && target !== i) {
-            // Dropping on the neighbour's left half inserts before it; the
-            // dragged column is removed first, so indices past it shift by one.
-            var at = target > i ? target - 1 : target;
+            // Dropping on a header to the left inserts before it; dropping on
+            // one to the right inserts after it (the dragged column is removed
+            // first, so `target` is its final slot either way).
             var moving = cols.splice(i, 1)[0];
-            cols.splice(at, 0, moving);
+            cols.splice(target, 0, moving);
             renderHead();
             renderRows();
             saveLayout();
@@ -253,6 +259,9 @@ const SCRIPT: &str = r#"
         var cur = state.sort;
         var desc = cur && cur.key === col.key ? !cur.descending : false;
         send({ type: "set-sort", key: col.key, descending: desc });
+      });
+      th.addEventListener("keydown", function (e) {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); th.click(); }
       });
       tr.appendChild(th);
     });
@@ -320,11 +329,11 @@ pub fn list_html(snapshot: &ListSnapshot) -> String {
     };
     let snapshot_json =
         serde_json::to_string(&ViewSnapshot::List(snapshot.clone())).unwrap_or_else(|_| "{}".into());
-    let ver_html = if snapshot.show_version {
-        format!("<div class=\"ver\">PR Review Lens v{}</div>", env!("CARGO_PKG_VERSION"))
-    } else {
-        String::new()
-    };
+    let ver_html = format!(
+        "<div class=\"ver{}\">PR Review Lens v{}</div>",
+        if snapshot.show_version { " on" } else { "" },
+        env!("CARGO_PKG_VERSION")
+    );
     format!(
         "<style>{STYLE}</style>\
          <div class=\"wrap\">\
@@ -374,6 +383,29 @@ mod tests {
         assert!(out.contains("\\u2029"), "U+2029 must be escaped: {out}");
         assert!(!out.contains('\u{2028}'), "raw U+2028 leaked: {out}");
         assert!(!out.contains('\u{2029}'), "raw U+2029 leaked: {out}");
+    }
+
+    #[test]
+    fn drag_reorder_drops_at_the_target_slot_and_headers_are_keyboard_sortable() {
+        assert!(
+            SCRIPT.contains("var moving = cols.splice(i, 1)[0];\n            cols.splice(target, 0, moving);"),
+            "the dragged column is removed first, then placed at the target's final slot"
+        );
+        assert!(!SCRIPT.contains("target - 1"), "rightward drops must not insert before the target");
+        assert!(SCRIPT.contains("th.setAttribute(\"tabindex\", \"0\")"), "headers must be focusable");
+        assert!(
+            SCRIPT.contains("if (e.key === \"Enter\" || e.key === \" \") { e.preventDefault(); th.click(); }"),
+            "headers must sort from the keyboard"
+        );
+        assert!(SCRIPT.contains("classList.toggle(\"on\", !!state.show_version)"), "version visibility is live");
+        assert!(
+            SCRIPT.contains("function render() { renderRows(); renderFilter(); renderSort(); renderVersion(); }"),
+            "render() must call renderVersion() so snapshot toggles apply"
+        );
+        assert!(
+            SCRIPT.contains("state = m;\n      render();"),
+            "each newer snapshot must go through render()"
+        );
     }
 
     #[test]

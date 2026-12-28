@@ -228,8 +228,10 @@ html::-webkit-scrollbar, body::-webkit-scrollbar { display: none !important; wid
 .icon-btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .icon-btn:hover { background: var(--openidea-bg-hover); color: var(--openidea-fg); border-color: var(--openidea-border); }
 .icon-btn:focus-visible, .action-btn:focus-visible, .card-body a:focus-visible { outline: 1px solid var(--openidea-accent); outline-offset: 1px; }
-.ver { margin-right: auto; align-self: center; font-size: 0.75em; color: var(--openidea-fg-muted); opacity: .6; text-align: left; white-space: nowrap; }
-#ruler { position: fixed; right: 0; top: 0; width: 16px; height: 100%; z-index: 6; display: flex; flex-direction: column; justify-content: center; gap: 4px; padding: 4px 0; box-sizing: border-box; }
+.ver { display: none; margin-right: auto; align-self: center; font-size: 0.75em; color: var(--openidea-fg-muted); opacity: .6; text-align: left; white-space: nowrap; }
+.ver.on { display: inline-block; }
+#ruler { position: fixed; right: 0; top: 0; width: 16px; height: 100%; z-index: 6; display: none; flex-direction: column; justify-content: center; gap: 4px; padding: 4px 0; box-sizing: border-box; }
+#ruler.on { display: flex; }
 #ruler .tick { width: 100%; min-height: 2px; height: 2px; background: var(--openidea-fg-muted); opacity: .5; cursor: pointer; }
 #ruler .tick:hover { opacity: 1; background: var(--openidea-fg-strong); }
 #ruler .tick.current { width: 100%; height: 2px; min-height: 2px; background: var(--openidea-fg); opacity: 1; }
@@ -287,19 +289,19 @@ const SCRIPT: &str = r#"
     view: "detail", rev: 0, comment_id: 0, body_html: "", raw_body: "",
     replies: [], resolved: false, can_reply: false, can_resolve: false,
     is_mine: false, has_url: false, is_general: false, error: null,
-    clear_draft: false, show_ruler: false, show_version: false
+    clear_draft: false, show_ruler: false, show_version: false, error_source: null
   };
   var ta = document.getElementById("reply-text");
   var btn = document.getElementById("reply-send");
   var sending = false;
   var editSaving = false;
-  var lastCommentId = state.comment_id;
+  var editSavingText = null;
   var sync = function () { if (btn) btn.disabled = sending || !ta || !ta.value.trim(); };
   var sendReply = function () {
     if (sending || !ta || !ta.value.trim()) return;
     sending = true;
     sync();
-    send({ type: "reply", body: ta.value });
+    send({ type: "reply", comment_id: state.comment_id, body: ta.value });
   };
   if (ta) {
     ta.addEventListener("input", sync);
@@ -339,15 +341,25 @@ const SCRIPT: &str = r#"
   };
   var cancelEdit = function () {
     editSaving = false;
+    editSavingText = null;
     renderBody(true);
   };
   var updateCurrentTick = function () {
     var ruler = document.getElementById("ruler");
-    if (!ruler) return;
+    if (!ruler || !state.show_ruler) return;
     var segs = document.querySelectorAll('[id^="seg-"]');
+    if (!segs.length) return;
     var current = 0;
-    for (var i = 0; i < segs.length; i++) {
-      if (segs[i].getBoundingClientRect().top <= 48) current = i;
+    var doc = document.documentElement;
+    if (doc.scrollHeight > window.innerHeight + 2 && window.scrollY + window.innerHeight >= doc.scrollHeight - 2) {
+      // At the bottom the last segment can be below the reference line but is
+      // still the one being read. Only applies when the page can scroll; a
+      // short page that fits the viewport highlights by the top rule.
+      current = segs.length - 1;
+    } else {
+      for (var i = 0; i < segs.length; i++) {
+        if (segs[i].getBoundingClientRect().top <= 48) current = i;
+      }
     }
     Array.prototype.forEach.call(ruler.children, function (t, j) { t.classList.toggle("current", j === current); });
   };
@@ -362,7 +374,9 @@ const SCRIPT: &str = r#"
     }).join("");
     var ruler = document.getElementById("ruler");
     if (!ruler) return;
+    ruler.classList.toggle("on", !!state.show_ruler);
     ruler.innerHTML = "";
+    if (!state.show_ruler) return;
     var segs = document.querySelectorAll('[id^="seg-"]');
     Array.prototype.forEach.call(segs, function (seg) {
       var tick = document.createElement("div");
@@ -400,6 +414,10 @@ const SCRIPT: &str = r#"
       wrap.classList.toggle("has-composer", !!state.can_reply);
       wrap.classList.toggle("has-ruler", !!state.show_ruler);
     }
+    var ruler = document.getElementById("ruler");
+    if (ruler) ruler.classList.toggle("on", !!state.show_ruler);
+    var ver = document.querySelector(".ver");
+    if (ver) ver.classList.toggle("on", !!state.show_version);
   };
   var renderError = function () {
     var box = document.getElementById("detail-error");
@@ -412,15 +430,23 @@ const SCRIPT: &str = r#"
     if (!m || m.view !== "detail") return;
     if (typeof m.rev !== "number" || m.rev <= state.rev) return;
     if (state.comment_id && m.comment_id !== state.comment_id) return;
-    var switched = m.comment_id !== lastCommentId;
-    var forceBody = editSaving && !m.error;
-    editSaving = false;
+    // Only a snapshot carrying the exact text that was saved acknowledges the
+    // edit; unrelated snapshots must not close the editor or drop typed text.
+    // An edit's own failure (tagged error_source "edit") ends the pending save
+    // without touching the textarea, and if the user typed more while the save
+    // was in flight the editor stays open instead of being clobbered.
+    var editDone = editSaving && !m.error && m.raw_body === editSavingText;
+    var editFailed = editSaving && m.error != null && m.error_source === "edit";
+    var editBox = document.getElementById("edit-text");
+    var keepEditing = editDone && editBox && editBox.value.trim() !== editSavingText;
+    if (editDone || editFailed) { editSaving = false; editSavingText = null; }
+    // A reply request ends on success (draft cleared) or on its own error; an
+    // unrelated snapshot must not re-enable Reply while the POST is pending.
+    if (m.clear_draft || (m.error != null && m.error_source === "reply")) sending = false;
     state = m;
-    sending = false;
-    lastCommentId = m.comment_id;
-    if (ta && (m.clear_draft || switched)) ta.value = "";
+    if (ta && m.clear_draft) ta.value = "";
     sync();
-    renderBody(forceBody);
+    renderBody(editDone && !keepEditing);
     renderReplies();
     renderStatus();
     renderError();
@@ -446,6 +472,7 @@ const SCRIPT: &str = r#"
       var box = document.getElementById("edit-text");
       if (box && box.value.trim()) {
         editSaving = true;
+        editSavingText = box.value.trim();
         send({ type: "edit", comment_id: state.comment_id, body: box.value });
       }
     }
@@ -505,12 +532,13 @@ pub fn detail_html(c: &Comment, snap: &DetailSnapshot) -> String {
          </button>",
         show(!snap.is_general)
     );
-    let ruler_div = if snap.show_ruler { "<div id=\"ruler\"></div>".to_owned() } else { String::new() };
-    let ver_html = if snap.show_version {
-        format!("<span class=\"ver\">PR Review Lens v{}</span>", env!("CARGO_PKG_VERSION"))
-    } else {
-        String::new()
-    };
+    let ruler_div =
+        format!("<div id=\"ruler\"{}></div>", if snap.show_ruler { " class=\"on\"" } else { "" });
+    let ver_html = format!(
+        "<span class=\"ver{}\">PR Review Lens v{}</span>",
+        if snap.show_version { " on" } else { "" },
+        env!("CARGO_PKG_VERSION")
+    );
     let wrap_class = format!(
         "wrap{}{}",
         if snap.can_reply { " has-composer" } else { "" },
@@ -567,4 +595,46 @@ pub fn detail_html(c: &Comment, snap: &DetailSnapshot) -> String {
         resolve_btn = resolve_btn,
         view_js = json_for_script(&snapshot_json),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_correlates_edit_and_reply_state_with_snapshots() {
+        assert!(!SCRIPT.contains("forceBody"), "unrelated snapshots must not force-render the body");
+        assert!(
+            SCRIPT.contains("m.raw_body === editSavingText"),
+            "an edit is acknowledged only by the snapshot carrying the saved body"
+        );
+        assert!(
+            SCRIPT.contains(r#"m.error != null && m.error_source === "edit""#),
+            "only an edit-tagged error ends a pending edit save"
+        );
+        assert!(
+            SCRIPT.contains(r#"m.error != null && m.error_source === "reply""#),
+            "only a reply-tagged error ends a pending reply"
+        );
+        assert!(
+            !SCRIPT.contains("if (m.clear_draft || m.error) sending = false;"),
+            "unrelated error snapshots must not re-enable Reply mid-POST"
+        );
+        assert!(
+            SCRIPT.contains("editBox.value.trim() !== editSavingText"),
+            "text typed while a save is in flight keeps the editor open"
+        );
+        assert!(
+            SCRIPT.contains("renderBody(editDone && !keepEditing)"),
+            "a kept-open editor must not be replaced by the snapshot body"
+        );
+        assert!(SCRIPT.contains("comment_id: state.comment_id, body: ta.value"), "replies carry the target id");
+        assert!(
+            SCRIPT.contains("doc.scrollHeight > window.innerHeight + 2 && window.scrollY + window.innerHeight >= doc.scrollHeight - 2"),
+            "ruler scrollspy only takes the end-of-document rule on scrollable pages"
+        );
+        assert!(SCRIPT.contains("renderReplies();\n    renderStatus();\n    renderError();"), "apply refreshes status");
+        assert!(SCRIPT.contains("ruler.classList.toggle(\"on\", !!state.show_ruler)"));
+        assert!(SCRIPT.contains("ver.classList.toggle(\"on\", !!state.show_version)"));
+    }
 }

@@ -14,7 +14,7 @@ use openidea_plugin::host;
 
 use crate::diff::DiffCache;
 use crate::model::{Comment, RemoteInfo};
-use crate::views::{ListFilter, SortSpec};
+use crate::views::{ErrorSource, ListFilter, SortSpec};
 
 const META: &str = "meta";
 const COMMENTS: &str = "comments";
@@ -361,6 +361,8 @@ pub struct UiState {
     pub rev: u64,
     /// Last action error shown in the detail view.
     pub error: Option<String>,
+    /// Which action produced `error` (for request-scoped UI state).
+    pub error_source: Option<ErrorSource>,
     /// One-shot flag: the next detail snapshot clears the client reply draft.
     pub clear_draft: bool,
 }

@@ -157,6 +157,19 @@ pub struct ReplyView {
     pub html: String,
 }
 
+/// Which detail action produced the current error. The iframe uses this to
+/// end only the request that actually failed (a failed Resolve must not
+/// re-enable a pending Reply, and a failed Edit must not leave a stale
+/// "saving" flag behind).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ErrorSource {
+    Reply,
+    Edit,
+    Resolve,
+    Other,
+}
+
 /// Snapshot for the detail document. `rev` + `comment_id` address the thread:
 /// the iframe ignores snapshots for another comment or an older revision.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -173,6 +186,8 @@ pub struct DetailSnapshot {
     pub has_url: bool,
     pub is_general: bool,
     pub error: Option<String>,
+    /// Set together with `error` to identify the failed action.
+    pub error_source: Option<ErrorSource>,
     /// One-shot: clear the reply draft when this snapshot is applied.
     pub clear_draft: bool,
     pub show_ruler: bool,
@@ -198,7 +213,7 @@ pub enum ViewMessage {
     SetFilter { filter: String },
     SetSort { key: String, descending: bool },
     SaveLayout { layout: serde_json::Value },
-    Reply { body: String },
+    Reply { comment_id: u64, body: String },
     Edit { comment_id: u64, body: String },
     SetResolved { comment_id: u64, resolved: bool },
     GotoLine { comment_id: u64 },

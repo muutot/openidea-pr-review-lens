@@ -53,7 +53,7 @@ https://github.com/l0ng-ai/openidea                    # 纯仓库（PR 仍按�
 
 clone / checkout PR 分支 → `vcs-changed` 事件触发自动加载；或运行命令 **PR Review Lens: Reload comments for this PR**。打开评论所在文件会自动贴。
 
-列表/详情面板采用 **typed snapshot 协议**：Rust 是视图状态的唯一所有者（当前列表/详情、过滤、排序、选中评论、错误与一次性的草稿清除标志），iframe 只渲染最新快照，并把用户操作编码成类型化消息（`open` / `back` / `reload` / `set-filter` / `set-sort` / `save-layout` / `reply` / `edit` / `set-resolved` / `goto-line` / `open-url` / `open-external`）回传。每条快照带单调递增的 `rev`，详情快照还带 `comment_id`，iframe 会丢弃过期或目标不符的快照，因此旧面板永远不会误操作已切换的评论。Reload、排序、过滤、回复、编辑、resolve 都只向已打开的 iframe 推送新快照，不再重建整份 HTML；只有列表 ↔ 详情切换、分支切换会重建面板结构。持久化按项目 scope 拆成 `meta` / `comments` / `diff` 三个 key，旧版合并 `state` 数据首次访问时自动迁移一次后删除。
+列表/详情面板采用 **typed snapshot 协议**：Rust 是视图状态的唯一所有者（当前列表/详情、过滤、排序、选中评论、错误及其来源与一次性的草稿清除标志），iframe 只渲染最新快照，并把用户操作编码成类型化消息（`open` / `back` / `reload` / `set-filter` / `set-sort` / `save-layout` / `reply` / `edit` / `set-resolved` / `goto-line` / `open-url` / `open-external`）回传。每条快照带单调递增的 `rev`，详情快照还带 `comment_id` 与错误来源 `error_source`（`reply` / `edit` / `resolve` / `other`）；`reply`/`edit`/`set-resolved`/`goto-line`/`open-url` 都携带目标 `comment_id`，iframe 会丢弃过期或目标不符的快照，并只根据对应来源的快照结束挂起中的回复/编辑状态，Rust 侧也拒绝与当前选中评论不符的目标消息，因此旧面板永远不会误操作已切换的评论。Reload、排序、过滤、回复、编辑、resolve 都只向已打开的 iframe 推送新快照，不再重建整份 HTML；只有列表 ↔ 详情切换、分支切换、scoped 列表 Back，以及 Reload 失败后缓存已清空（或仍停留在分支变更提示页）时会重建面板文档。持久化按项目 scope 拆成 `meta` / `comments` / `diff` 三个 key，旧版合并 `state` 数据首次访问时自动迁移一次后删除。
 
 ### 在 PR 改动行上直接评论
 
@@ -91,8 +91,8 @@ clone / checkout PR 分支 → `vcs-changed` 事件触发自动加载；或运�
 ## 验证
 
 ```sh
-cargo test --manifest-path Cargo.toml    # 73 passed
+cargo test --manifest-path Cargo.toml    # 94 passed
 cargo build --target wasm32-wasip2 --release
 ```
 
-单测覆盖：分支解析、remote 解析（含 ssh:// 与 URL token）、源 URL/PR 链接解析、PR 反查（候选 head owner、编码 `head=` 探针、分页回退与跨响应 open 优先、取消/请求上限、空分支与错误提示、PR-less 分支自动重试抑制、GitCode 单请求兼容）、GitHub 评论解析、GitCode 评论解析（含对象型 diff_file）、GitCode 回复拉取（默认开启、v4 discussions `end_id`/`end_system_id` 游标翻页、系统 note 过滤、`load-replies` 就地更新已打开详情/列表）、Markdown hover 与正文渲染（单次转义、标题/列表/引用/代码块/表格行）、同行多评论合并、unified diff / GitCode patch 的改动行解析、PR head SHA 解析、两平台新建评论 payload、持久化（`meta`/`comments`/`diff` 拆分读写、旧 `state` 迁移一次并删除、`clear` 清空、pinned vs 推断 source 在 remote 变化时的行为）、分支切换先清缓存再加载（失败也不留旧评论/装饰）、部分失败时缓存/装饰/计数一致、列表过滤排序（Rust 侧）、typed snapshot 协议（无 iframe 重建、`rev` 单调、详情目标校验、列表↔详情切换重建文档、回复/编辑/resolve 的 store 更新与草稿清除、失败不翻转状态、JSON 转义）。
+单测覆盖：分支解析、remote 解析（含 ssh:// 与 URL token）、源 URL/PR 链接解析、PR 反查（候选 head owner、编码 `head=` 探针、分页回退与跨响应 open 优先、取消/请求上限、空分支与错误提示、PR-less 分支自动重试抑制、失败分支离开（含 detached HEAD）后清除抑制并自动重试、GitCode 单请求兼容）、GitHub 评论解析、GitCode 评论解析（含对象型 diff_file、detail 无 position 时不改动原评论、缺省 `is_outdated` 不覆盖列表值）、GitCode 回复拉取（默认开启、v4 discussions `end_id`/`end_system_id` 游标翻页、系统 note 过滤、null/畸形 note 单条跳过不丢整页、原始页满时即使有条目被跳过也继续游标翻页、`notes` 缺失/非数组的 discussion 丢弃且不抹掉缓存回复、`data` 非数组（含错误信封）视为解析失败、`load-replies` 就地更新已打开详情/列表并清除旧错误）、Markdown hover 与正文渲染（单次转义、标题/列表/引用/代码块/表格行）、同行多评论合并、unified diff / GitCode patch 的改动行解析、PR head SHA 解析、两平台新建评论 payload、持久化（`meta`/`comments`/`diff` 拆分读写、旧 `state` 迁移一次并删除、`clear` 清空、pinned vs 推断 source 在 remote 变化时的行为）、分支切换先清缓存再加载（失败也不留旧评论/装饰；detached HEAD 的 `vcs-changed` 直接丢弃旧分支缓存并重建面板；`resolve_source` 失败按分支记住失败，避免每个 VCS 事件重复报错）、部分失败时缓存/装饰/计数一致（目标仓库/PR 变化时不复用旧仓库缓存、旧回复与旧登录）、行尾标记重绘（resolve 后立即更新，`showResolved=false` 隐藏后清掉旧标记；分支已切换的旧详情帧 resolve 只清不重绘）、gutter 按 `showResolved` 过滤、分支不匹配时不返回 gutter 动作/不画行尾标记、`showResolved=false` 时 `show-comments` 单条可见评论直接进详情、列表过滤排序（Rust 侧）、列头键盘排序与拖动列序、scoped 列表 Back 重建文档、typed snapshot 协议（无 iframe 重建、`rev` 单调、详情/回复目标校验、列表↔详情切换重建文档、回复/编辑/resolve 的 store 更新与草稿清除、失败不翻转状态、`error_source` 只结束对应挂起请求、编辑失败/保存期间继续输入不丢文本、Reload 失败清空缓存后重建已打开的列表、短页 ruler 不高亮最后一条、ruler/版本号可动态开关、JSON 转义）。

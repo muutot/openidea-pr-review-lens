@@ -43,8 +43,8 @@ pub use state::{
 pub use views::detail as detail_html;
 pub use views::list as list_html;
 pub use views::{
-    DetailSnapshot, ListFilter, ListRow, ListSnapshot, ReplyView, SortKey, SortSpec, ViewMessage, ViewSnapshot,
-    decode_view_message,
+    DetailSnapshot, ErrorSource, ListFilter, ListRow, ListSnapshot, ReplyView, SortKey, SortSpec, ViewMessage,
+    ViewSnapshot, decode_view_message,
 };
 
 const SET: &str = "pr-review-lens";

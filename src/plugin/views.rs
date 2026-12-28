@@ -31,7 +31,10 @@ impl PrReviewLens {
                 }
                 Mode::List => {
                     self.ui.scope = None;
-                    self.sync();
+                    // The list document renders #back and the host status from
+                    // its initial snapshot, so leaving a scoped list rebuilds
+                    // the frame instead of patching it in place.
+                    host::refresh_view("comments");
                 }
             },
             ViewMessage::Reload => self.reload_from_view(),
@@ -48,9 +51,9 @@ impl PrReviewLens {
                 }
             }
             ViewMessage::SaveLayout { layout } => save_layout(&layout),
-            ViewMessage::Reply { body } => {
-                if self.detail_id().is_some() {
-                    self.submit_reply(&body);
+            ViewMessage::Reply { comment_id, body } => {
+                if self.ui.mode == Mode::Detail(comment_id) {
+                    self.submit_reply(comment_id, &body);
                 }
             }
             ViewMessage::Edit { comment_id, body } => {

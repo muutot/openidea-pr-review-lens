@@ -35,6 +35,10 @@ pub struct PrReviewLens {
     frame: Frame,
     /// Gutter cache: one entry per document path for the current scope.
     gutter_docs: BTreeMap<String, Vec<GutterAction>>,
+    /// Paths that currently carry our inline decoration set in the editor, so
+    /// `apply_cached` can clear a file whose visible comments became empty
+    /// without issuing an IPC call for every unrelated file focus.
+    decorated_paths: HashSet<String>,
 }
 
 fn notify_warning(msg: &str) {
@@ -167,15 +171,9 @@ impl PrReviewLens {
             self.ui = UiState::default();
             self.frame = Frame::None;
             self.invalidate_gutter_cache();
+            self.decorated_paths.clear();
             // Editor markers belong to the previous scope's project.
             let _ = host::clear_decorations(SET);
-        }
-    }
-
-    fn detail_id(&self) -> Option<u64> {
-        match self.ui.mode {
-            Mode::Detail(id) => Some(id),
-            Mode::List => None,
         }
     }
 
@@ -187,10 +185,20 @@ impl PrReviewLens {
             None => Mode::List,
         };
         if self.ui.mode != mode {
-            self.ui.error = None;
+            self.clear_error();
             self.ui.clear_draft = false;
         }
         self.ui.mode = mode;
+    }
+
+    fn set_error(&mut self, source: ErrorSource, msg: String) {
+        self.ui.error = Some(msg);
+        self.ui.error_source = Some(source);
+    }
+
+    fn clear_error(&mut self) {
+        self.ui.error = None;
+        self.ui.error_source = None;
     }
 
     /// Clear the list scope and detail selection, keeping the user's filter
@@ -320,6 +328,7 @@ impl PrReviewLens {
             has_url: !c.html_url.is_empty(),
             is_general: c.is_general,
             error: self.ui.error.clone(),
+            error_source: if self.ui.error.is_some() { self.ui.error_source } else { None },
             clear_draft: self.ui.clear_draft,
             show_ruler: bool_setting("showRuler", false),
             show_version: bool_setting("showVersion", false),
@@ -367,6 +376,7 @@ impl PrReviewLens {
         }
         self.store.clear_branch_cache();
         let _ = host::clear_decorations(SET);
+        self.decorated_paths.clear();
         self.invalidate_gutter_cache();
     }
 
@@ -558,7 +568,15 @@ impl PrReviewLens {
             let meta = self.store.meta();
             meta.source.is_some() && meta.source_pinned
         };
-        let info = self.resolve_source(&repo, pinned)?;
+        let info = match self.resolve_source(&repo, pinned) {
+            Ok(info) => info,
+            Err(e) => {
+                // Remember the failure so the automatic VCS reload does not
+                // retry (and notify) on every commit/fetch for this branch.
+                self.store.remember_failed_branch(&branch);
+                return Err(e);
+            }
+        };
         if task.is_cancelled() {
             return Err(Error::Invalid("cancelled".into()));
         }
@@ -573,15 +591,35 @@ impl PrReviewLens {
             }
         };
         let mut failures = LoadFailures::default();
-        let mut comments = self.fetch_comments(&info, pr, &task, &mut failures)?;
+        let mut comments = match self.fetch_comments(&info, pr, &task, &mut failures) {
+            Ok(c) => c,
+            Err(e) => {
+                if !e.to_string().contains("cancelled") {
+                    self.store.remember_failed_branch(&branch);
+                }
+                return Err(e);
+            }
+        };
         // Reloading replaces comments with freshly parsed ones (empty replies),
         // which would wipe replies fetched earlier by load-replies. Carry them
-        // over by comment id so the detail view keeps the full thread.
+        // over by comment id so the detail view keeps the full thread — only
+        // when the cache belongs to the same target, so a re-derived remote
+        // change never leaks the old repository's replies onto matching ids.
         let old_comments = self.store.comments().to_vec();
-        let real_me = self.store.meta().me.clone().or_else(|| {
-            if info.host == Host::GitCode { crate::api::gitcode_login(&info) } else { None }
-        });
-        carry_over_replies(&mut comments, &old_comments, real_me.as_deref());
+        let old_meta = self.store.meta().clone();
+        let same_target = old_meta.pr == Some(pr)
+            && old_meta
+                .source
+                .as_ref()
+                .is_some_and(|s| s.host == info.host && s.owner == info.owner && s.repo == info.repo);
+        let real_me = old_meta
+            .me
+            .clone()
+            .filter(|_| same_target)
+            .or_else(|| if info.host == Host::GitCode { crate::api::gitcode_login(&info) } else { None });
+        if same_target {
+            carry_over_replies(&mut comments, &old_comments, real_me.as_deref());
+        }
         // Refresh GitCode thread replies from the v4 discussions endpoint on
         // every Reload so the detail view shows the full thread like GitHub
         // does. On by default; `refreshRepliesOnReload=false` opts out (the
@@ -622,8 +660,13 @@ impl PrReviewLens {
         }
         let partial = failures.endpoint_failures > 0;
         // On a partial failure keep the previous comment cache so the list,
-        // decorations and count all agree on what is actually shown.
-        let shown: Vec<Comment> = if partial { old_comments } else { comments };
+        // decorations and count all agree on what is actually shown — but only
+        // when the cached comments belong to the same repository/PR that was
+        // just resolved. After a re-derived remote change, reusing the old
+        // repository's comments with the new meta/diff would point writes at
+        // the wrong repository.
+        let keep_old = partial && same_target;
+        let shown: Vec<Comment> = if keep_old { old_comments } else { comments };
         self.store.update_meta(|m| {
             m.pr = Some(pr);
             m.source = Some(saved_info.clone());
@@ -633,7 +676,7 @@ impl PrReviewLens {
             m.failed_branch = None;
         });
         self.store.set_diff(diff);
-        if !partial {
+        if !keep_old {
             self.store.set_comments(shown.clone());
         }
         self.draw_decorations(&shown);
@@ -670,9 +713,15 @@ impl PrReviewLens {
     /// Clear the decoration set and redraw it from `comments` when inline
     /// markers are enabled. Clearing first drops markers for files that no
     /// longer have comments (e.g. after a branch switch).
-    fn draw_decorations(&self, comments: &[Comment]) {
+    fn draw_decorations(&mut self, comments: &[Comment]) {
         let _ = host::clear_decorations(SET);
+        self.decorated_paths.clear();
         if !bool_setting("showInline", false) {
+            return;
+        }
+        // Never repaint the previous branch's markers on a new checkout.
+        let branch = current_branch().unwrap_or_default();
+        if self.store.meta().branch.as_deref().is_some_and(|b| b != branch.as_str()) {
             return;
         }
         let max = usize_setting("maxComments", 200);
@@ -688,7 +737,19 @@ impl PrReviewLens {
             let items = decorations(list, path, max);
             if !items.is_empty() {
                 let _ = host::set_markdown_decorations(path, SET, &items);
+                self.decorated_paths.insert(path.to_owned());
             }
+        }
+    }
+
+    /// Clear the tracked inline markers for one document path. A no-op when
+    /// the file was never decorated, so hot paths avoid the IPC round-trip.
+    fn clear_decorations_for(&mut self, path: &str) {
+        let stale: Vec<String> =
+            self.decorated_paths.iter().filter(|p| same_file(p, path)).cloned().collect();
+        for p in stale {
+            let _ = host::set_markdown_decorations(&p, SET, &[]);
+            self.decorated_paths.remove(&p);
         }
     }
 
@@ -698,11 +759,13 @@ impl PrReviewLens {
         // file-opened/editor-focused are hot paths in agent sessions, and a
         // storage read + full JSON parse here can stall the IDE.
         if !bool_setting("showInline", false) {
+            self.clear_decorations_for(path);
             return;
         }
         // Never draw the previous branch's comments on the new branch's file.
         let branch = current_branch().unwrap_or_default();
         if self.store.meta().branch.as_deref().is_some_and(|b| b != branch.as_str()) {
+            self.clear_decorations_for(path);
             return;
         }
         let max = usize_setting("maxComments", 200);
@@ -712,10 +775,20 @@ impl PrReviewLens {
             let visible: Vec<&Comment> = comments.iter().filter(|c| show_resolved || !c.resolved).collect();
             decorations(visible, path, max)
         };
-        // An empty list is a no-op: calling set_markdown_decorations with no
-        // items is an IPC round-trip on the event path.
+        // `set_markdown_decorations` replaces the file's set, so an empty list
+        // clears it. If a marker was drawn before (e.g. the only comment got
+        // resolved and is hidden by showResolved), clear the path that was
+        // actually decorated.
         if !items.is_empty() {
             let _ = host::set_markdown_decorations(path, SET, &items);
+            let previously_decorated: Vec<String> =
+                self.decorated_paths.iter().filter(|p| same_file(p, path)).cloned().collect();
+            for p in previously_decorated {
+                self.decorated_paths.remove(&p);
+            }
+            self.decorated_paths.insert(path.to_owned());
+        } else {
+            self.clear_decorations_for(path);
         }
     }
 
@@ -780,17 +853,20 @@ impl PrReviewLens {
             };
             // v4 wraps the list in {"data": [...], "end_id": ..., "end_system_id": ...};
             // accept a bare array too.
-            let Some((discussions, next)) = parse_gitcode_discussions_page(&raw) else {
+            let Some(parsed) = parse_gitcode_discussions_page(&raw) else {
                 last_error =
                     Some(format!("page {page}: unexpected response: {}", raw.chars().take(120).collect::<String>()));
                 break;
             };
-            let count = discussions.len();
+            // Pagination uses the raw entry count: malformed entries are
+            // dropped individually and must not make a full page look short.
+            let count = parsed.raw_count;
+            let next = parsed.cursor;
             if count == 0 {
                 break;
             }
             let mut fresh = 0usize;
-            for disc in discussions {
+            for disc in parsed.discussions {
                 if !disc.id.is_empty() && seen_discussions.insert(disc.id.clone()) {
                     fresh += 1;
                 }
@@ -823,10 +899,9 @@ impl PrReviewLens {
         (out, visited, last_error)
     }
 
-    /// Reply to the comment currently shown in detail mode. GitCode only:
-    /// GitHub review replies need a different endpoint and are not wired here.
-    fn post_reply(&mut self, body: &str) -> Result<(), Error> {
-        let id = self.detail_id().ok_or_else(|| Error::Invalid("no comment selected".into()))?;
+    /// Reply to one comment. GitCode only: GitHub review replies need a
+    /// different endpoint and are not wired here.
+    fn post_reply(&mut self, id: u64, body: &str) -> Result<(), Error> {
         let (source, pr) = {
             let meta = self.store.meta();
             let source = meta.source.clone().ok_or_else(|| Error::Invalid("no source repository".into()))?;
@@ -858,10 +933,9 @@ impl PrReviewLens {
     /// Post the reply, append it to the cached thread, and push a fresh detail
     /// snapshot. No reload (which would fire 1+N HTTP requests inside the 5s
     /// view-event deadline).
-    fn submit_reply(&mut self, body: &str) {
-        let Some(id) = self.detail_id() else { return };
-        if let Err(e) = self.post_reply(body) {
-            self.ui.error = Some(e.to_string());
+    fn submit_reply(&mut self, id: u64, body: &str) {
+        if let Err(e) = self.post_reply(id, body) {
+            self.set_error(ErrorSource::Reply, e.to_string());
             self.sync();
             return;
         }
@@ -873,7 +947,7 @@ impl PrReviewLens {
             }
         });
         self.invalidate_gutter_cache();
-        self.ui.error = None;
+        self.clear_error();
         self.ui.clear_draft = true;
         self.sync();
     }
@@ -883,10 +957,10 @@ impl PrReviewLens {
     fn edit_comment(&mut self, id: u64, body: &str) {
         match self.edit_comment_inner(id, body) {
             Ok(()) => {
-                self.ui.error = None;
+                self.clear_error();
                 self.invalidate_gutter_cache();
             }
-            Err(e) => self.ui.error = Some(e.to_string()),
+            Err(e) => self.set_error(ErrorSource::Edit, e.to_string()),
         }
         self.sync();
     }
@@ -946,10 +1020,17 @@ impl PrReviewLens {
     fn set_resolved(&mut self, id: u64, resolved: bool) {
         match self.set_resolved_inner(id, resolved) {
             Ok(()) => {
-                self.ui.error = None;
+                self.clear_error();
                 self.invalidate_gutter_cache();
+                // Resolving changes whether the comment is visible when
+                // showResolved is off; redraw the markers now instead of
+                // leaving them until the next reload. draw_decorations clears
+                // without redrawing when the checkout no longer matches the
+                // cached branch.
+                let comments = self.store.comments().to_vec();
+                self.draw_decorations(&comments);
             }
-            Err(e) => self.ui.error = Some(e.to_string()),
+            Err(e) => self.set_error(ErrorSource::Resolve, e.to_string()),
         }
         self.sync();
     }
@@ -986,7 +1067,7 @@ impl PrReviewLens {
     }
 
     fn notify_unavailable(&mut self, action: &str) {
-        self.ui.error = Some(format!("Cannot {action}: no selected GitCode discussion"));
+        self.set_error(ErrorSource::Other, format!("Cannot {action}: no selected GitCode discussion"));
         self.sync();
     }
 
@@ -1015,15 +1096,17 @@ impl PrReviewLens {
         match self.load() {
             Ok(msg) => {
                 self.invalidate_gutter_cache();
-                self.ui.error = None;
+                self.clear_error();
                 self.set_status(&msg);
                 self.sync();
             }
             Err(e) => {
                 notify_error(&format!("Reload failed: {e}"));
                 // Leave the branch-changed notice so the list (with its own
-                // Reload button) is shown instead of a stale notice.
-                if self.frame == Frame::Notice {
+                // Reload button) is shown instead of a stale notice, and
+                // rebuild when the failed load already dropped the cached
+                // comments (drop_stale_branch) so stale rows do not linger.
+                if self.frame == Frame::Notice || self.store.comments().is_empty() {
                     host::refresh_view("comments");
                 }
             }
@@ -1150,6 +1233,7 @@ impl PrReviewLens {
 
     fn clear(&mut self) {
         let _ = host::clear_decorations(SET);
+        self.decorated_paths.clear();
         self.store.clear();
         self.invalidate_gutter_cache();
     }

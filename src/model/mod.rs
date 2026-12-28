@@ -520,7 +520,7 @@ struct GcDetail {
     #[serde(default)]
     position: Option<GcDetailPosition>,
     #[serde(default, rename = "is_outdated")]
-    is_outdated: bool,
+    is_outdated: Option<bool>,
     #[serde(default, rename = "created_at")]
     created_at: String,
 }
@@ -600,119 +600,97 @@ pub struct GcDiscussion {
     pub notes: Vec<GcNote>,
 }
 
-fn string_or_num<'de, D>(d: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let v = serde_json::Value::deserialize(d)?;
-    Ok(match v {
-        serde_json::Value::String(s) => s,
-        serde_json::Value::Number(n) => n.to_string(),
-        _ => String::new(),
-    })
+/// Parse one v4 discussion value. Malformed discussions and notes are skipped
+/// individually instead of failing the whole page; explicit JSON nulls in
+/// optional fields (system notes, deleted users, null bodies) are tolerated.
+/// A discussion whose `notes` field is missing or not an array is dropped:
+/// treating it as an empty thread would silently wipe cached replies.
+fn parse_gc_discussion(v: &serde_json::Value) -> Option<GcDiscussion> {
+    let obj = v.as_object()?;
+    let id = match obj.get("id") {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => return None,
+    };
+    let notes = obj.get("notes")?.as_array()?.iter().filter_map(parse_gc_note).collect();
+    Some(GcDiscussion { id, notes })
 }
 
-#[derive(Debug, Deserialize)]
-struct RawGcDiscussion {
-    #[serde(default, deserialize_with = "string_or_num")]
-    id: String,
-    #[serde(default)]
-    notes: Vec<RawGcNote>,
+fn parse_gc_note(v: &serde_json::Value) -> Option<GcNote> {
+    let obj = v.as_object()?;
+    if obj.get("system").and_then(|s| s.as_bool()).unwrap_or(false) {
+        return None;
+    }
+    let id = match obj.get("id")? {
+        serde_json::Value::Number(n) => n.as_u64()?,
+        serde_json::Value::String(s) => s.parse().ok()?,
+        _ => return None,
+    };
+    let author = obj.get("author").and_then(|a| a.as_object());
+    let field = |k: &str| author.and_then(|a| a.get(k)).and_then(|s| s.as_str()).filter(|s| !s.is_empty());
+    let author = field("username").or_else(|| field("name")).unwrap_or("unknown").to_owned();
+    let body = obj.get("body").and_then(|b| b.as_str()).unwrap_or_default().to_owned();
+    Some(GcNote { id, author, body })
 }
 
-#[derive(Debug, Deserialize)]
-struct RawGcNote {
-    #[serde(default)]
-    id: Option<u64>,
-    #[serde(default)]
-    system: bool,
-    #[serde(default)]
-    body: String,
-    #[serde(default)]
-    author: RawGcAuthor,
+/// One parsed GitCode v4 discussions page: the parsed discussions, the
+/// `(end_id, end_system_id)` cursor for the next page, and the raw number of
+/// entries in the page payload (before malformed entries were dropped, so
+/// pagination can still tell a full page from the last page).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GcDiscussionsPage {
+    pub discussions: Vec<GcDiscussion>,
+    pub cursor: Option<(u64, u64)>,
+    pub raw_count: usize,
 }
-
-#[derive(Debug, Default, Deserialize)]
-struct RawGcAuthor {
-    #[serde(default)]
-    username: String,
-    #[serde(default)]
-    name: String,
-}
-
-fn convert_discussions(raw: Vec<RawGcDiscussion>) -> Vec<GcDiscussion> {
-    raw.into_iter()
-        .map(|d| GcDiscussion {
-            id: d.id,
-            notes: d
-                .notes
-                .into_iter()
-                .filter(|n| !n.system)
-                .filter_map(|n| {
-                    let id = n.id?;
-                    let author = if !n.author.username.is_empty() {
-                        n.author.username
-                    } else if !n.author.name.is_empty() {
-                        n.author.name
-                    } else {
-                        "unknown".to_owned()
-                    };
-                    Some(GcNote { id, author, body: n.body })
-                })
-                .collect(),
-        })
-        .collect()
-}
-
-/// One parsed GitCode v4 discussions page: the discussions plus the
-/// `(end_id, end_system_id)` cursor for the next page.
-pub type GcDiscussionsPage = (Vec<GcDiscussion>, Option<(u64, u64)>);
 
 /// Parse one page of GitCode's v4 `merge_requests/{n}/discussions` response.
 /// GitCode ignores the `page` query parameter on this endpoint; the next page
 /// is requested with the `(end_id, end_system_id)` cursor returned alongside
-/// `data`. Accepts `{data: [...]}` or a bare array. Returns the discussions
-/// and that cursor, or `None` when the body is not a discussions payload.
+/// `data`. Accepts `{data: [...]}` or a bare array. Returns `None` when the
+/// body is not a discussions payload (including error envelopes whose `data`
+/// is null or not an array).
 pub fn parse_gitcode_discussions_page(json: &str) -> Option<GcDiscussionsPage> {
     let root: serde_json::Value = serde_json::from_str(json).ok()?;
-    if root.is_array() {
-        let raw: Vec<RawGcDiscussion> = serde_json::from_value(root).ok()?;
-        return Some((convert_discussions(raw), None));
-    }
-    #[derive(Deserialize)]
-    struct Envelope {
-        data: Vec<RawGcDiscussion>,
-        #[serde(default)]
-        end_id: Option<serde_json::Value>,
-        #[serde(default)]
-        end_system_id: Option<serde_json::Value>,
-    }
-    let env: Envelope = serde_json::from_value(root).ok()?;
     let num = |v: Option<&serde_json::Value>| {
         v.and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
     };
-    let cursor = num(env.end_id.as_ref()).zip(num(env.end_system_id.as_ref()));
-    Some((convert_discussions(env.data), cursor))
+    if let Some(items) = root.as_array() {
+        let discussions = items.iter().filter_map(parse_gc_discussion).collect();
+        return Some(GcDiscussionsPage { discussions, cursor: None, raw_count: items.len() });
+    }
+    let obj = root.as_object()?;
+    // An error envelope ({"error_msg": ...}) is not a discussions page, even
+    // when it carries a `data` field holding null or an error object.
+    let items = obj.get("data")?.as_array()?;
+    let discussions = items.iter().filter_map(parse_gc_discussion).collect();
+    let cursor = num(obj.get("end_id")).zip(num(obj.get("end_system_id")));
+    Some(GcDiscussionsPage { discussions, cursor, raw_count: items.len() })
 }
 
 impl Comment {
     /// Apply a GitCode single-comment detail response (`GET /pulls/comments/{id}`)
     /// to this comment. Returns true when the detail carried a diff position
     /// (path + line); author/outdated/created_at are refreshed when present.
+    /// Nothing is mutated unless the detail yields a usable position, so a
+    /// partial or positionless detail never corrupts the list-endpoint data.
     pub(crate) fn apply_gitcode_detail(&mut self, detail: &str) -> bool {
         let Ok(d) = serde_json::from_str::<GcDetail>(detail) else { return false };
+        let Some(p) = d.position else { return false };
+        let Some(path) = p.new_path.or(p.old_path) else { return false };
+        let Some(line) = p.new_line else { return false };
         if !d.user.login.is_empty() {
             self.author = d.user.login;
         }
         // `outdated` means "line moved by a later commit" — independent of the
-        // thread's resolved state (which came from the list endpoint).
-        self.outdated = d.is_outdated;
+        // thread's resolved state (which came from the list endpoint). Only
+        // overwrite it when the detail actually carries the field.
+        if let Some(outdated) = d.is_outdated {
+            self.outdated = outdated;
+        }
         if !d.created_at.is_empty() {
             self.created_at = d.created_at;
         }
-        let Some(p) = d.position else { return false };
-        let Some(path) = p.new_path.or(p.old_path) else { return false };
-        let Some(line) = p.new_line else { return false };
         self.path = path;
         self.line = line;
         true
