@@ -1,5 +1,5 @@
 use crate::*;
-use super::Frame;
+use super::{Frame, IDENTITY_REFRESH_DELAY_MS, IDENTITY_TIMER};
 use openidea_plugin::views::{Body, View, ViewEvent, Views};
 use openidea_plugin::{Error, Invocation, host};
 
@@ -21,6 +21,12 @@ impl PrReviewLens {
                 let exists = self.store.comments().iter().any(|c| c.comment_id == id);
                 if exists {
                     self.select_comment(Some(id));
+                    // Re-opening the thread that is already on screen rebuilds
+                    // the snapshot in place: re-check the login first so its
+                    // Edit affordance follows an account change.
+                    if self.frame == Frame::Detail(id) {
+                        self.refresh_identity_best_effort();
+                    }
                     self.sync();
                 }
             }
@@ -123,6 +129,14 @@ impl Views for PrReviewLens {
                 };
                 self.frame = Frame::Detail(id);
                 self.ui.clear_draft = false;
+                // Rendering stays offline. A thread frame schedules one bounded
+                // login re-check (see `handle_events`): the host replaces a
+                // pending timer with the same id, so viewport resizes and
+                // repeated renders collapse into a single lookup whose result
+                // patches the open snapshot when the login changed.
+                if self.should_refresh_identity() {
+                    let _ = host::schedule(IDENTITY_TIMER, IDENTITY_REFRESH_DELAY_MS);
+                }
                 let status = if c.replies.is_empty() { String::new() } else { format!("{} reply", c.replies.len()) };
                 Ok(View::new(Body::Html(detail_html::detail_html(&c, &snap))).status(status.as_str()))
             }

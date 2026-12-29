@@ -38,6 +38,17 @@ pub struct Meta {
     /// repo or rotated URL token) takes effect.
     #[serde(default = "default_true")]
     pub source_pinned: bool,
+    /// True when the pinned source's token was supplied by a Set source URL
+    /// carrying a token; such a token wins over the git remote. False when
+    /// the token was harvested from the remote URL, which keeps re-deriving
+    /// on every load so rotation or removal takes effect.
+    #[serde(default)]
+    pub source_token_explicit: bool,
+    /// Credential scoping ruleset [`Meta::source`] was resolved under (see
+    /// [`CREDENTIAL_EPOCH`]). Missing in pre-1.3.1 state, so it reads as 0
+    /// and writes stay disabled until one Reload re-resolves the source.
+    #[serde(default)]
+    pub credential_epoch: u8,
     /// PR number pinned by `set-source` (from a PR URL), if any.
     pub forced_pr: Option<u32>,
     /// Current user's login, for labelling replies/edits.
@@ -54,12 +65,23 @@ fn default_true() -> bool {
     true
 }
 
+/// Credential scoping ruleset the persisted source was resolved under.
+/// - 0: pre-1.3.1. The source has no `token_secret`; authorization fell back
+///   to the plugin-wide `gh`/`gitcode` secret, which 1.3.0 (and earlier)
+///   also overwrote with URL tokens from other projects.
+/// - 1: per project + source `source/<entry>` entries, plus the explicit
+///   Settings fallback. Write commands on epoch-0 state require one Reload
+///   first so the credential is re-derived instead of reusing that fallback.
+pub const CREDENTIAL_EPOCH: u8 = 1;
+
 impl Default for Meta {
     fn default() -> Self {
         Self {
             pr: None,
             source: None,
             source_pinned: true,
+            source_token_explicit: false,
+            credential_epoch: CREDENTIAL_EPOCH,
             forced_pr: None,
             me: None,
             branch: None,
@@ -102,6 +124,45 @@ pub fn stable_hash(s: &str) -> String {
         h = h.wrapping_mul(0x100000001b3);
     }
     format!("{h:016x}")
+}
+
+/// Secret-group namespace holding the per-project, per-source URL tokens
+/// (`[[contributes.secretGroups]] name = "source"` in `plugin.toml`).
+pub const SOURCE_SECRET_GROUP: &str = "source";
+
+/// Settings-visible entry id for a source credential:
+/// `<host>-<owner>-<repo>-<hash>`, where the hash covers the project scope
+/// and the normalized source, so the same repository in two projects gets two
+/// entries and accounts never share a token. Always a valid secret-group
+/// entry id (a-z, 0-9, '-', at most 64 chars).
+pub fn source_secret_entry(scope: &str, info: &RemoteInfo) -> String {
+    fn slug(value: &str, max: usize) -> String {
+        let mut out = String::new();
+        for ch in value.chars() {
+            let c = ch.to_ascii_lowercase();
+            let c = if c.is_ascii_lowercase() || c.is_ascii_digit() { c } else { '-' };
+            if c == '-' && (out.is_empty() || out.ends_with('-')) {
+                continue;
+            }
+            out.push(c);
+        }
+        let out = out.trim_end_matches('-');
+        out.chars().take(max).collect::<String>().trim_end_matches('-').to_owned()
+    }
+    let host = info.host.label().to_ascii_lowercase();
+    let owner = slug(&info.owner, 20);
+    let repo = slug(&info.repo, 20);
+    let owner = if owner.is_empty() { "owner".to_owned() } else { owner };
+    let repo = if repo.is_empty() { "repo".to_owned() } else { repo };
+    let key = format!("{scope}\n{host}\n{}\n{}", info.owner.to_ascii_lowercase(), info.repo.to_ascii_lowercase());
+    let hash = stable_hash(&key);
+    format!("{host}-{owner}-{repo}-{}", &hash[..8])
+}
+
+/// Full secret name (`source/<entry>`) for `host::secret_set`,
+/// `host::secret_delete`, `host::secret_is_set` and `{{secret:<name>}}`.
+pub fn source_secret_name(scope: &str, info: &RemoteInfo) -> String {
+    format!("{SOURCE_SECRET_GROUP}/{}", source_secret_entry(scope, info))
 }
 
 /// Storage scope for the current project: a stable hash of the project root,
@@ -165,11 +226,27 @@ impl Store {
     pub fn meta(&mut self) -> &Meta {
         if self.meta.is_none() {
             self.migrate_legacy();
-            let loaded = host::storage::get(&meta_key(&self.scope))
+            let mut loaded = host::storage::get(&meta_key(&self.scope))
                 .ok()
                 .flatten()
                 .and_then(|raw| serde_json::from_str::<Meta>(&raw).ok())
                 .unwrap_or_default();
+            // 1.3.0's legacy migration could copy a raw URL token into `meta`.
+            // Move it into this project + source's scoped entry (or drop it
+            // when the host cannot store it) and rewrite the stored meta
+            // without the raw token before any update can re-persist it.
+            if let Some(src) = loaded.source.as_mut()
+                && let Some(token) = src.url_token.take()
+            {
+                let name = source_secret_name(&self.scope, src);
+                if host::secret_set(&name, &token).is_ok() {
+                    src.token_secret = Some(name);
+                    loaded.source_token_explicit = true;
+                }
+                if let Ok(raw) = serde_json::to_string(&loaded) {
+                    let _ = host::storage::set(&meta_key(&self.scope), &raw);
+                }
+            }
             self.meta = Some(loaded);
         }
         self.meta.as_ref().expect("meta initialized above")
@@ -276,6 +353,9 @@ impl Store {
         let _ = host::storage::delete(&comments_key(&self.scope));
         let _ = host::storage::delete(&diff_key(&self.scope));
         let _ = host::storage::delete(&legacy_key(&self.scope));
+        if self.scope != GLOBAL_SCOPE {
+            sanitize_bare_legacy_state();
+        }
         self.legacy_checked = true;
         self.meta = Some(Meta::default());
         self.comments = Some(Vec::new());
@@ -290,6 +370,12 @@ impl Store {
             return;
         }
         self.legacy_checked = true;
+        if self.scope != GLOBAL_SCOPE {
+            // A v0.1.0 install wrote the bare `state` key before state was
+            // split per project; project scopes never read it, so a raw URL
+            // token there would otherwise stay in plugin storage forever.
+            sanitize_bare_legacy_state();
+        }
         let legacy = legacy_key(&self.scope);
         let Ok(Some(raw)) = host::storage::get(&legacy) else { return };
         let Ok(old) = serde_json::from_str::<LegacyState>(&raw) else {
@@ -297,12 +383,32 @@ impl Store {
             return;
         };
         if host::storage::get(&meta_key(&self.scope)).ok().flatten().is_none() {
+            // Persisted sources never carry a raw URL token: a pre-1.0 Set
+            // source could still hold one in the legacy blob. Move it into
+            // this project + source's entry in the `source` secret group when
+            // the host accepts it; otherwise drop it (the user re-enters it)
+            // rather than writing it into `meta`.
+            let mut source = old.source;
+            let mut source_token_explicit = false;
+            if let Some(src) = source.as_mut()
+                && let Some(token) = src.url_token.take()
+            {
+                let name = source_secret_name(&self.scope, src);
+                if host::secret_set(&name, &token).is_ok() {
+                    src.token_secret = Some(name);
+                    source_token_explicit = true;
+                }
+            }
             let meta = Meta {
                 pr: old.pr,
-                source: old.source,
+                source,
                 // Keep a migrated source pinned: the legacy code always used
                 // the saved source, which is what an explicit override expects.
                 source_pinned: true,
+                source_token_explicit,
+                // Legacy state predates scoped credentials: one Reload must
+                // re-resolve the source before writes are allowed.
+                credential_epoch: 0,
                 forced_pr: old.forced_pr,
                 me: old.me,
                 branch: old.branch,
@@ -326,6 +432,33 @@ impl Store {
             let _ = host::storage::set(&diff_key(&self.scope), &encoded);
         }
         let _ = host::storage::delete(&legacy);
+    }
+}
+
+/// Strip a raw URL token from the bare `state` key written by v0.1.0 (before
+/// state was scoped per project). No project owns that blob, so the token
+/// cannot be attributed to a scoped entry; removing it from storage is the
+/// only way to keep it out of the plugin's persisted state. Other legacy
+/// fields are left intact for projectless (global-scope) reads.
+fn sanitize_bare_legacy_state() {
+    let Ok(Some(raw)) = host::storage::get(LEGACY) else { return };
+    let Ok(mut blob) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        let _ = host::storage::delete(LEGACY);
+        return;
+    };
+    let Some(token) = blob.get_mut("source").and_then(|s| s.get_mut("url_token")).filter(|t| !t.is_null()) else {
+        return;
+    };
+    *token = serde_json::Value::Null;
+    match serde_json::to_string(&blob) {
+        Ok(encoded) => {
+            if host::storage::set(LEGACY, &encoded).is_err() {
+                let _ = host::storage::delete(LEGACY);
+            }
+        }
+        Err(_) => {
+            let _ = host::storage::delete(LEGACY);
+        }
     }
 }
 

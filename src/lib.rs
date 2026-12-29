@@ -37,8 +37,9 @@ pub use model::{
 };
 pub use plugin::PrReviewLens;
 pub use state::{
-    Meta, Mode, Scope, Store, UiState, bool_setting, branch_changed_since_cache, current_branch, current_root,
-    load_layout, save_layout, stable_hash, state_scope, usize_setting,
+    CREDENTIAL_EPOCH, Meta, Mode, SOURCE_SECRET_GROUP, Scope, Store, UiState, bool_setting,
+    branch_changed_since_cache, current_branch, current_root, load_layout, save_layout, source_secret_entry,
+    source_secret_name, stable_hash, state_scope, usize_setting,
 };
 pub use views::detail as detail_html;
 pub use views::list as list_html;

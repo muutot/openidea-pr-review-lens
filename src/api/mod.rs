@@ -71,27 +71,46 @@ impl IgnoreFilters {
     }
 }
 
-/// Attach the host's Bearer credential to a request. A URL-embedded token
-/// (GitCode) takes precedence; otherwise the host's keychain secret is used
-/// when set. This is the single place that knows the host's auth convention.
+/// Attach the host's Bearer credential to a request, in precedence order:
+/// 1. a token from the URL being used right now (in memory only),
+/// 2. the project + source scoped entry in the `source` secret group,
+/// 3. the plugin-wide `gh` / `gitcode` Settings secret.
+///
+/// This is the single place that knows the host's auth convention.
 pub fn authorized(mut req: openidea_plugin::HttpRequest, info: &RemoteInfo, remote_token: Option<&str>) -> openidea_plugin::HttpRequest {
     if let Some(tok) = remote_token.or(info.url_token.as_deref()) {
         // Both hosts document Bearer; GitCode also accepts PRIVATE-TOKEN.
         req = req.header("Authorization", &format!("Bearer {tok}"));
+    } else if let Some(name) = info.token_secret.as_deref().filter(|name| host::secret_is_set(name)) {
+        // Scoped to the project + source that supplied the token; the host
+        // fills the placeholder, the plugin never reads the value.
+        req = req.header("Authorization", &format!("Bearer {{{{secret:{name}}}}}"));
     } else if host::secret_is_set(info.host.secret()) {
         req = req.header("Authorization", &format!("Bearer {{{{secret:{}}}}}", info.host.secret()));
     }
     req
 }
 
-/// GET a host API endpoint. A URL-embedded token (GitCode) takes precedence;
-/// otherwise the host's keychain secret is used when set.
+/// GET a host API endpoint using the credential precedence of [`authorized`].
 pub fn api_get(url: &str, remote_token: Option<&str>, info: &RemoteInfo) -> Result<String, Error> {
     api_get_accept(url, remote_token, info, "application/json")
 }
 
 fn api_get_accept(url: &str, remote_token: Option<&str>, info: &RemoteInfo, accept: &str) -> Result<String, Error> {
-    let req = authorized(openidea_plugin::HttpRequest::get(url), info, remote_token).header("Accept", accept);
+    api_get_accept_within(url, remote_token, info, accept, None)
+}
+
+/// GET with an optional per-request timeout. The host caps it to the call's
+/// own budget, so a short timeout only shortens a slow request.
+fn api_get_accept_within(
+    url: &str,
+    remote_token: Option<&str>,
+    info: &RemoteInfo,
+    accept: &str,
+    timeout_ms: Option<u32>,
+) -> Result<String, Error> {
+    let mut req = authorized(openidea_plugin::HttpRequest::get(url), info, remote_token).header("Accept", accept);
+    req.timeout_ms = timeout_ms;
     let resp = host::fetch(&req)?;
     if !(200..300).contains(&resp.status) {
         return Err(Error::Invalid(format!(
@@ -156,11 +175,21 @@ pub fn api_post_json(url: &str, info: &RemoteInfo, body: &str) -> Result<String,
     send_json("POST", url, info, body)
 }
 
+/// Upper bound for the strict login re-check (writes and Reload run inside an
+/// open task with a 60 s budget, so one slow lookup cannot use it all).
+pub(crate) const LOGIN_TIMEOUT_MS: u32 = 8_000;
+
 /// Current GitCode login (`GET /user`), used to label locally appended replies
 /// and to decide whether the open comment is editable. Best-effort.
 pub(crate) fn gitcode_login(info: &RemoteInfo) -> Option<String> {
+    gitcode_login_within(info, LOGIN_TIMEOUT_MS)
+}
+
+/// Login lookup bounded by `timeout_ms` (capped by the host to the call
+/// budget). Used for best-effort re-checks that run inside a normal 5 s call.
+pub(crate) fn gitcode_login_within(info: &RemoteInfo, timeout_ms: u32) -> Option<String> {
     let url = format!("{}/user", info.host.api_base());
-    api_get(&url, info.url_token.as_deref(), info)
+    api_get_accept_within(&url, info.url_token.as_deref(), info, "application/json", Some(timeout_ms))
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
         .and_then(|v| v.get("login").and_then(|s| s.as_str()).map(str::to_owned))

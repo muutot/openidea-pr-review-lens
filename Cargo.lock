@@ -97,7 +97,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 [[package]]
 name = "openidea-plugin"
 version = "0.1.0"
-source = "git+ssh://git@ssh.github.com:443/l0ng-ai/openidea.git?tag=v0.1.57#ceb020857a729c4d337ac8f400b4f7cf0a7d517f"
+source = "git+ssh://git@ssh.github.com:443/l0ng-ai/openidea.git?tag=v0.1.63#7e204e15aed6c2305d36e565c8133a2b03639484"
 dependencies = [
  "serde",
  "serde_json",
@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "pr-review-lens"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "openidea-plugin",
  "serde",

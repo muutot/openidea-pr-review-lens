@@ -24,10 +24,10 @@ fn stored_comments() -> Vec<Comment> {
     Store::open().comments().to_vec()
 }
 fn gitcode_source() -> RemoteInfo {
-    RemoteInfo { host: Host::GitCode, owner: "o".into(), repo: "r".into(), url_token: None }
+    RemoteInfo { host: Host::GitCode, owner: "o".into(), repo: "r".into(), url_token: None, token_secret: None }
 }
 fn github_source() -> RemoteInfo {
-    RemoteInfo { host: Host::GitHub, owner: "o".into(), repo: "r".into(), url_token: None }
+    RemoteInfo { host: Host::GitHub, owner: "o".into(), repo: "r".into(), url_token: None, token_secret: None }
 }
 /// Parse the `window.__VIEW__` snapshot embedded in a rendered view.
 fn snapshot_of(view: &openidea_plugin::views::View) -> ViewSnapshot {
@@ -509,8 +509,15 @@ fn load_replies_command_patches_open_detail_view() {
     let result = plugin.run_command("load-replies", &inv, None).unwrap().unwrap();
     assert!(result.contains("Loaded replies for 1 comment(s)"), "{result}");
 
-    let disc_urls: Vec<String> = mock
-        .requests()
+    let requests = mock.requests();
+    let user = requests.iter().find(|r| r.url.ends_with("/user")).expect("load-replies re-checks the login");
+    assert_eq!(user.timeout_ms, Some(crate::api::LOGIN_TIMEOUT_MS));
+    assert!(
+        mock.tasks().iter().any(|t| t.title == "Loading review replies" && t.ended),
+        "load-replies runs inside a cancellable host task that ends with the command: {:?}",
+        mock.tasks()
+    );
+    let disc_urls: Vec<String> = requests
         .iter()
         .map(|r| r.url.clone())
         .filter(|u| u.contains("/discussions"))
@@ -726,6 +733,7 @@ fn raw_keychain_tokens_are_sent_with_bearer_scheme() {
         owner: "o".into(),
         repo: "r".into(),
         url_token: None,
+        token_secret: None,
     };
     api_get("https://api.github.com/repos/o/r/pulls/42/comments", None, &info).unwrap();
     assert_eq!(bearer_of(&mock.requests()[0]), Some("gh_pat"));
@@ -737,16 +745,25 @@ fn raw_keychain_tokens_are_sent_with_bearer_scheme() {
 
 #[test]
 fn set_source_migrated_url_token_is_sent_with_bearer_scheme() {
-    // P2 regression: set-source moves a URL token into the keychain and
-    // clears url_token before reload; that reload must still authenticate.
+    // P2 regression: set-source stores a URL token in this project + source's
+    // `source/<entry>` secret and clears url_token before reload; that reload
+    // must still authenticate. The plugin-wide Settings secrets hold sentinel
+    // values throughout, so a regression that writes or reads them is caught.
+    const SETTINGS_GC: &str = "settings_gc_sentinel";
+    const SETTINGS_GH: &str = "settings_gh_sentinel";
     let mock = MockHost::install().with_capabilities(&[
         "storage",
         "secrets",
         "net:api.gitcode.com",
+        "net:api.github.com",
         "project.read",
         "vcs.read",
     ]);
-    mock.declare_secret(TOKEN_GITCODE);
+    mock.set_secret(TOKEN_GITCODE, SETTINGS_GC);
+    mock.set_secret(TOKEN_GH, SETTINGS_GH);
+    let source = remote_info("https://gitcode.com/o/r.git").unwrap();
+    let scoped = source_secret_name(&state_scope(), &source);
+    mock.declare_secret(&scoped);
     mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
         root: "/project".into(),
         branch: Some("pr-42".into()),
@@ -754,13 +771,8 @@ fn set_source_migrated_url_token_is_sent_with_bearer_scheme() {
         ..Default::default()
     }]);
     mock.on_fetch(|req| {
-        let auth = req
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-            .map(|(_, value)| value.as_str())
-            .unwrap_or("");
-        if auth == "Bearer SYNTHETIC_TOKEN" {
+        let auth = bearer_of(req).unwrap_or("");
+        if auth == "SYNTHETIC_TOKEN" || auth == SETTINGS_GC || auth == SETTINGS_GH {
             Ok(openidea_plugin::HttpResponse { status: 200, headers: Vec::new(), body: b"[]".to_vec() })
         } else {
             Ok(openidea_plugin::HttpResponse { status: 401, headers: Vec::new(), body: b"[]".to_vec() })
@@ -778,8 +790,22 @@ fn set_source_migrated_url_token_is_sent_with_bearer_scheme() {
         storage.values().all(|v| !v.contains("SYNTHETIC_TOKEN")),
         "token leaked into persisted state: {storage:?}"
     );
-    assert!(stored_meta().source_pinned, "set-source must persist an explicit pin");
+    let meta = stored_meta();
+    assert!(meta.source_pinned, "set-source must persist an explicit pin");
+    assert!(meta.source_token_explicit, "a token pasted into Set source wins over the remote");
+    assert_eq!(meta.credential_epoch, CREDENTIAL_EPOCH);
+    assert_eq!(
+        meta.source.as_ref().and_then(|s| s.token_secret.as_deref()),
+        Some(scoped.as_str()),
+        "the token is recorded as this project + source's scoped secret"
+    );
     assert!(mock.requests().iter().all(|req| bearer_of(req) == Some("SYNTHETIC_TOKEN")));
+    // The plugin-wide Settings secrets still hold their sentinels: a request
+    // that falls back to them carries the sentinel, never the URL token.
+    api_get("https://api.gitcode.com/api/v5/user", None, &gitcode_source()).unwrap();
+    assert_eq!(bearer_of(mock.requests().last().unwrap()), Some(SETTINGS_GC));
+    api_get("https://api.github.com/user", None, &github_info()).unwrap();
+    assert_eq!(bearer_of(mock.requests().last().unwrap()), Some(SETTINGS_GH));
 }
 
 #[test]
@@ -1203,6 +1229,7 @@ fn head_owner_candidates_prioritizes_tracking_and_fork_remotes() {
         owner: "l0ng-ai".into(),
         repo: "openidea".into(),
         url_token: None,
+        token_secret: None,
     };
     let remotes = vec![
         ("muutot".to_string(), "ssh://ssh.github.com:443/muutot/openidea.git".to_string()),
@@ -1523,6 +1550,7 @@ fn github_info() -> RemoteInfo {
         owner: "l0ng-ai".into(),
         repo: "openidea".into(),
         url_token: None,
+        token_secret: None,
     }
 }
 
@@ -1644,6 +1672,7 @@ fn gitcode_branch_resolution_keeps_single_legacy_list_request() {
         owner: "o".into(),
         repo: "r".into(),
         url_token: None,
+        token_secret: None,
     };
     let owners = vec!["fork".to_string()];
     let got = resolve_pr_with_owners("feat/gc", &gc, &owners).unwrap();
@@ -1740,6 +1769,8 @@ fn legacy_state_blob_is_migrated_once_and_deleted() {
     assert_eq!((meta.pr, meta.branch.as_deref(), meta.me.as_deref()), (Some(7), Some("pr-7"), Some("alice")));
     assert_eq!(meta.source.as_ref().map(|s| s.host), Some(Host::GitCode));
     assert!(meta.source_pinned, "a migrated legacy source stays pinned");
+    assert!(!meta.source_token_explicit);
+    assert_eq!(meta.credential_epoch, 0, "migrated legacy state requires one Reload before writes");
     assert_eq!(store.comments().len(), 1);
     assert_eq!(store.comments()[0].body, "old");
 
@@ -2033,6 +2064,9 @@ fn reply_success_appends_reply_and_clears_draft() {
         if req.method.eq_ignore_ascii_case("POST") && req.url.ends_with("/discussions/disc-1/comments") {
             return json_ok(r#"{"id":99}"#);
         }
+        if req.url.ends_with("/user") {
+            return json_ok(r#"{"login":"alice"}"#);
+        }
         json_ok("[]")
     });
     seed_meta(Meta { pr: Some(7), source: Some(gitcode_source()), me: Some("alice".into()), ..Meta::default() });
@@ -2083,6 +2117,9 @@ fn reply_failure_reports_error_and_keeps_draft() {
     ]);
     mock.set_secret(TOKEN_GITCODE, "gitcode_pat");
     mock.on_fetch(|req| {
+        if req.url.ends_with("/user") {
+            return json_ok(r#"{"login":"bob"}"#);
+        }
         if req.method.eq_ignore_ascii_case("POST") {
             return Ok(openidea_plugin::HttpResponse { status: 500, headers: Vec::new(), body: b"boom".to_vec() });
         }
@@ -2104,15 +2141,32 @@ fn reply_failure_reports_error_and_keeps_draft() {
     plugin.handle("comments", msg(ViewMessage::Open { id: 42 }), &inv).unwrap();
     plugin.render("comments", None, &inv).unwrap();
     let before = mock.view_messages().len();
+    let requests_before = mock.requests().len();
     plugin.handle("comments", msg(ViewMessage::Reply { comment_id: 42, body: "thanks".into() }), &inv).unwrap();
     let msgs = mock.view_messages();
     let patches: Vec<&str> = msgs[before..].iter().map(|(_, m)| m.as_str()).collect();
     assert_eq!(patches.len(), 1, "{patches:?}");
+    // A failed write is the first sign of an account change: the reply still
+    // fails, but the login is re-checked (bounded best-effort lookup) and the
+    // open snapshot's Edit affordance follows the account behind the credential.
+    let requests = mock.requests();
+    let user = requests[requests_before..]
+        .iter()
+        .find(|r| r.url.ends_with("/user"))
+        .expect("a failed reply re-checks the login");
+    assert_eq!(user.timeout_ms, Some(crate::plugin::BEST_EFFORT_LOGIN_TIMEOUT_MS));
+    assert_eq!(stored_meta().me.as_deref(), Some("bob"));
+    assert!(
+        mock.tasks().iter().any(|t| t.title == "Posting review reply" && t.ended),
+        "the reply runs inside a host task that ends with the action: {:?}",
+        mock.tasks()
+    );
     match serde_json::from_str::<ViewSnapshot>(patches[0]).unwrap() {
         ViewSnapshot::Detail(d) => {
             assert!(d.replies.is_empty(), "a failed reply must not be appended");
             assert!(!d.clear_draft, "a failed reply keeps the draft for retry");
             assert!(d.error.as_deref().is_some_and(|e| e.contains("500")), "{:?}", d.error);
+            assert!(!d.is_mine, "the refreshed login (bob) no longer owns alice's comment");
         }
         other => panic!("expected detail snapshot, got {other:?}"),
     }
@@ -2128,6 +2182,9 @@ fn edit_requires_matching_author_and_patches_store() {
     mock.on_fetch(|req| {
         if req.method.eq_ignore_ascii_case("PATCH") && req.url.ends_with("/pulls/comments/42") {
             return json_ok(r#"{"id":42}"#);
+        }
+        if req.url.ends_with("/user") {
+            return json_ok(r#"{"login":"alice"}"#);
         }
         json_ok("[]")
     });
@@ -2269,7 +2326,15 @@ fn add_comment_persists_to_store_with_author_and_time() {
     plugin.render("comments", None, &inv).unwrap();
     let result = plugin.run_command("add-comment", &inv, Some("12")).unwrap().unwrap();
     assert!(result.contains("Comment posted on line 12"), "{result}");
-    let posted = mock.requests().into_iter().find(|r| r.method.eq_ignore_ascii_case("POST")).unwrap();
+    let requests = mock.requests();
+    let user = requests.iter().find(|r| r.url.ends_with("/user")).expect("add-comment re-checks the login");
+    assert_eq!(user.timeout_ms, Some(crate::api::LOGIN_TIMEOUT_MS));
+    assert!(
+        mock.tasks().iter().any(|t| t.title == "Posting review comment" && t.ended),
+        "add-comment runs inside a host task that ends with the command: {:?}",
+        mock.tasks()
+    );
+    let posted = requests.into_iter().find(|r| r.method.eq_ignore_ascii_case("POST")).unwrap();
     assert!(posted.url.ends_with("https://api.gitcode.com/api/v5/repos/o/r/pulls/7/comments"), "{}", posted.url);
     let payload: serde_json::Value = serde_json::from_slice(posted.body.as_deref().unwrap()).unwrap();
     assert_eq!((payload["path"].as_str(), payload["position"].as_u64()), (Some("src/a.rs"), Some(12)));
@@ -3090,5 +3155,2397 @@ fn show_comments_promotes_single_unresolved_when_resolved_hidden() {
     match snapshot_of(&plugin.render("comments", None, &inv).unwrap()) {
         ViewSnapshot::Detail(d) => assert_eq!(d.comment_id, 1, "the one visible comment opens directly"),
         other => panic!("expected the unresolved comment's detail, got {other:?}"),
+    }
+}
+
+#[test]
+fn source_secret_names_are_scoped_deterministic_and_valid_entry_ids() {
+    let gc = remote_info("https://gitcode.com/CANN/cann-ops.git").unwrap();
+    let a = source_secret_name("scope-a", &gc);
+    let b = source_secret_name("scope-b", &gc);
+    assert_ne!(a, b, "the same repository in two projects must not share a secret entry");
+    assert_eq!(a, source_secret_name("scope-a", &gc), "deterministic for the same scope + source");
+    let upper = RemoteInfo { owner: "CANN".into(), repo: "CANN-OPS".into(), ..gc.clone() };
+    assert_eq!(a, source_secret_name("scope-a", &upper), "owner/repo case does not change the entry");
+    let gh = remote_info("https://github.com/cann/cann-ops.git").unwrap();
+    assert_ne!(source_secret_name("scope-a", &gh), a, "different hosts use different entries");
+    let entry = source_secret_entry("scope-a", &gc);
+    assert!(entry.starts_with("gitcode-cann-cann-ops-"), "{entry}");
+    assert_eq!(entry.len(), "gitcode-cann-cann-ops-".len() + 8);
+    assert_eq!(a, format!("{SOURCE_SECRET_GROUP}/{entry}"));
+
+    // Long or unusual names stay within the host's entry-id rules.
+    let long = RemoteInfo {
+        host: Host::GitHub,
+        owner: "Owner.With:Odd_Chars-And-A-Long-Name".into(),
+        repo: "a-very-long-repository-name-that-keeps-going".into(),
+        url_token: None,
+        token_secret: None,
+    };
+    let entry = source_secret_entry("scope", &long);
+    assert!(entry.len() <= 64, "{entry}");
+    assert!(entry.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit()), "{entry}");
+    assert!(
+        entry.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.')),
+        "{entry}"
+    );
+    // Degenerate names still produce a usable entry id.
+    let empty = RemoteInfo {
+        host: Host::GitCode,
+        owner: "///".into(),
+        repo: String::new(),
+        url_token: None,
+        token_secret: None,
+    };
+    assert!(source_secret_entry("scope", &empty).starts_with("gitcode-owner-repo-"));
+
+    // Two repositories or owners in the same project get distinct entries,
+    // including names whose 20-char slugs collide.
+    let base = RemoteInfo {
+        host: Host::GitHub,
+        owner: "acme".into(),
+        repo: "widget".into(),
+        url_token: None,
+        token_secret: None,
+    };
+    let sibling = RemoteInfo { repo: "gadget".into(), ..base.clone() };
+    let cousin = RemoteInfo { owner: "other".into(), ..base.clone() };
+    let long_a = RemoteInfo {
+        owner: "owner-with-a-very-long-shared-prefix-alpha".into(),
+        repo: "repo-with-a-very-long-shared-prefix-one".into(),
+        ..base.clone()
+    };
+    let long_b = RemoteInfo {
+        owner: "owner-with-a-very-long-shared-prefix-beta".into(),
+        repo: "repo-with-a-very-long-shared-prefix-two".into(),
+        ..base.clone()
+    };
+    let entry_a = source_secret_entry("scope", &long_a);
+    let entry_b = source_secret_entry("scope", &long_b);
+    assert_eq!(
+        entry_a.rsplit_once('-').map(|(prefix, _)| prefix),
+        entry_b.rsplit_once('-').map(|(prefix, _)| prefix),
+        "the colliding names share the same slug prefix: {entry_a} vs {entry_b}"
+    );
+    let distinct: std::collections::BTreeSet<String> =
+        [&base, &sibling, &cousin, &long_a, &long_b].into_iter().map(|i| source_secret_entry("scope", i)).collect();
+    assert_eq!(distinct.len(), 5, "repos and owners must never share one scoped entry: {distinct:?}");
+}
+
+#[test]
+fn authorized_prefers_literal_token_then_scoped_secret_then_settings() {
+    let mock = MockHost::install().with_capabilities(&["secrets", "net:api.gitcode.com", "net:api.github.com"]);
+    mock.on_fetch(|_| json_ok("[]"));
+    mock.set_secret(TOKEN_GITCODE, "settings_pat");
+    mock.set_secret("source/gitcode-o-r-00000000", "scoped_pat");
+
+    let scoped =
+        RemoteInfo { token_secret: Some("source/gitcode-o-r-00000000".into()), ..gitcode_source() };
+    api_get("https://api.gitcode.com/api/v5/user", None, &scoped).unwrap();
+    assert_eq!(
+        bearer_of(&mock.requests()[0]),
+        Some("scoped_pat"),
+        "the project + source scoped entry wins over the plugin-wide Settings secret"
+    );
+
+    let literal = RemoteInfo { url_token: Some("url_pat".into()), ..scoped.clone() };
+    api_get("https://api.gitcode.com/api/v5/user", None, &literal).unwrap();
+    assert_eq!(bearer_of(&mock.requests()[1]), Some("url_pat"), "an in-memory URL token wins over stored secrets");
+
+    let missing = RemoteInfo { token_secret: Some("source/gitcode-o-r-ffffffff".into()), ..gitcode_source() };
+    api_get("https://api.gitcode.com/api/v5/user", None, &missing).unwrap();
+    assert_eq!(bearer_of(&mock.requests()[2]), Some("settings_pat"), "an unset scoped entry falls back to Settings");
+
+    let gh = github_source();
+    api_get("https://api.github.com/user", None, &gh).unwrap();
+    assert_eq!(bearer_of(&mock.requests()[3]), None, "no credential means an anonymous request");
+}
+
+/// Reviewer regression: a token supplied to project B's Set source must stay
+/// scoped to project B. Replying to project A's cached thread after visiting
+/// B must authenticate with A's own token, never B's, and label the reply
+/// with A's login.
+#[test]
+fn two_projects_keep_url_tokens_scoped_and_reply_with_their_own_credential() {
+    const ALICE: &str = "alice_token";
+    const BOB: &str = "bob_token";
+    const SETTINGS_GC: &str = "settings_gc_sentinel";
+    const SETTINGS_GH: &str = "settings_gh_sentinel";
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "net:api.github.com", "project.read", "vcs.read",
+    ]);
+    mock.set_secret(TOKEN_GITCODE, SETTINGS_GC);
+    mock.set_secret(TOKEN_GH, SETTINGS_GH);
+    // Project A: remote URL carries Alice's token. Project B: plain remote,
+    // Set source pastes Bob's token for the same repository and PR.
+    mock.set_vcs_repositories(vec![
+        openidea_plugin::RepositoryInfo {
+            root: "/project-a".into(),
+            branch: Some("pr-7".into()),
+            remotes: vec![("origin".into(), format!("https://oauth2:{ALICE}@gitcode.com/o/r.git"))],
+            ..Default::default()
+        },
+        openidea_plugin::RepositoryInfo {
+            root: "/project-b".into(),
+            branch: Some("main".into()),
+            remotes: vec![("origin".into(), "https://gitcode.com/o/r.git".into())],
+            ..Default::default()
+        },
+    ]);
+    let source = remote_info("https://gitcode.com/o/r.git").unwrap();
+    mock.set_project_root(Some("/project-a"));
+    let name_a = source_secret_name(&state_scope(), &source);
+    mock.declare_secret(&name_a);
+    mock.set_project_root(Some("/project-b"));
+    let name_b = source_secret_name(&state_scope(), &source);
+    mock.declare_secret(&name_b);
+    assert_ne!(name_a, name_b, "each project gets its own secret entry");
+    mock.on_fetch(move |req| {
+        let auth = bearer_of(req).unwrap_or("");
+        let login = if auth == ALICE {
+            "alice"
+        } else if auth == BOB {
+            "bob"
+        } else if auth == SETTINGS_GC || auth == SETTINGS_GH {
+            "settings"
+        } else {
+            return Ok(openidea_plugin::HttpResponse {
+                status: 401,
+                headers: Vec::new(),
+                body: b"who are you".to_vec(),
+            });
+        };
+        if req.url.ends_with("/user") {
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        if req.url.ends_with("/pulls/7") {
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        if req.url.ends_with("/pulls/7/files") {
+            return json_ok("[]");
+        }
+        if req.url.contains("/pulls/7/comments?") {
+            return json_ok(concat!(
+                r#"[{"id":11,"body":"parent","comment_type":"diff_comment","discussion_id":"disc-1","#,
+                r#""diff_file":"src/a.rs","diff_position":{"start_new_line":3},"user":{"login":"alice"}}]"#
+            ));
+        }
+        if req.method.eq_ignore_ascii_case("POST") && req.url.ends_with("/discussions/disc-1/comments") {
+            return json_ok(r#"{"id":99}"#);
+        }
+        json_ok("[]")
+    });
+
+    let mut plugin = PrReviewLens::default();
+
+    // 1. Project A loads as Alice from its remote URL token.
+    mock.set_project_root(Some("/project-a"));
+    let inv_a = mock.invocation();
+    let result = plugin.run_command("reload", &inv_a, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 1 review comments from PR #7"), "{result}");
+    let meta_a = stored_meta();
+    assert_eq!(meta_a.me.as_deref(), Some("alice"));
+    assert_eq!(meta_a.source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(name_a.as_str()));
+    assert!(openidea_plugin::host::secret_is_set(&name_a));
+    assert!(mock.requests().iter().all(|r| bearer_of(r) == Some(ALICE)));
+
+    // 2. Project B runs Set source with Bob's token on the same repository.
+    mock.set_project_root(Some("/project-b"));
+    let inv_b = mock.invocation();
+    let bob_url = format!("https://oauth2:{BOB}@gitcode.com/o/r/pulls/7");
+    mock.answer_next_prompt(Some(&[bob_url.as_str()]));
+    let before_b = mock.requests().len();
+    let result = plugin.run_command("set-source", &inv_b, None).unwrap().unwrap();
+    assert!(result.contains("Source set to GitCode o/r PR #7"), "{result}");
+    let meta_b = stored_meta();
+    assert_eq!(meta_b.me.as_deref(), Some("bob"));
+    assert_eq!(meta_b.source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(name_b.as_str()));
+    assert!(!mock.requests()[before_b..].is_empty());
+    assert!(mock.requests()[before_b..].iter().all(|r| bearer_of(r) == Some(BOB)));
+
+    // 3. Back in project A: the cached thread is replied to with A's token.
+    mock.set_project_root(Some("/project-a"));
+    let inv_a = mock.invocation();
+    assert_eq!(stored_meta().me.as_deref(), Some("alice"), "B's account must not overwrite A's cached identity");
+    plugin.render("comments", None, &inv_a).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Open { id: 11 }), &inv_a).unwrap();
+    plugin.render("comments", None, &inv_a).unwrap();
+    let before_reply = mock.requests().len();
+    plugin.handle("comments", msg(ViewMessage::Reply { comment_id: 11, body: "from A".into() }), &inv_a).unwrap();
+    let after_reply = mock.requests();
+    let posted = after_reply[before_reply..]
+        .iter()
+        .find(|r| r.method.eq_ignore_ascii_case("POST"))
+        .expect("reply POST");
+    assert_eq!(posted.url, "https://api.gitcode.com/api/v5/repos/o/r/pulls/7/discussions/disc-1/comments");
+    assert_eq!(
+        bearer_of(posted),
+        Some(ALICE),
+        "the reply must authenticate as project A's token, not project B's"
+    );
+    let comments = stored_comments();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].replies.len(), 1);
+    assert_eq!(comments[0].replies[0].author, "alice", "the panel labels the reply with A's login");
+    assert_eq!(comments[0].replies[0].body, "from A");
+    // Neither token ever reached storage, and no request fell back to or wrote
+    // the plugin-wide Settings secrets: they still hold their sentinels.
+    let storage = mock.storage();
+    assert!(
+        storage.values().all(|v| !v.contains(ALICE) && !v.contains(BOB)),
+        "a URL token leaked into persisted state: {storage:?}"
+    );
+    assert!(
+        after_reply.iter().all(|r| bearer_of(r) != Some(SETTINGS_GC) && bearer_of(r) != Some(SETTINGS_GH)),
+        "a load or reply fell back to the plugin-wide Settings secret"
+    );
+    api_get("https://api.gitcode.com/api/v5/user", None, &gitcode_source()).unwrap();
+    assert_eq!(bearer_of(mock.requests().last().unwrap()), Some(SETTINGS_GC));
+    api_get("https://api.github.com/user", None, &github_info()).unwrap();
+    assert_eq!(bearer_of(mock.requests().last().unwrap()), Some(SETTINGS_GH));
+}
+
+#[test]
+fn settings_secret_change_replaces_cached_identity_for_replies_and_edits() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_secret(TOKEN_GITCODE, "alice_pat");
+    mock.on_fetch(|req| {
+        let auth = bearer_of(req).unwrap_or("");
+        if req.url.ends_with("/user") {
+            let login = match auth {
+                "alice_pat" => "alice",
+                "bob_pat" => "bob",
+                _ => {
+                    return Ok(openidea_plugin::HttpResponse {
+                        status: 401,
+                        headers: Vec::new(),
+                        body: b"denied".to_vec(),
+                    });
+                }
+            };
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        if req.method.eq_ignore_ascii_case("POST") && req.url.ends_with("/discussions/disc-1/comments") {
+            return json_ok(r#"{"id":99}"#);
+        }
+        if req.method.eq_ignore_ascii_case("PATCH") && req.url.ends_with("/pulls/comments/42") {
+            return json_ok(r#"{"id":42}"#);
+        }
+        json_ok("[]")
+    });
+    seed_meta(Meta { pr: Some(7), source: Some(gitcode_source()), me: Some("alice".into()), ..Meta::default() });
+    seed_comments(vec![Comment {
+        comment_id: 42,
+        path: "src/a.rs".into(),
+        line: 5,
+        author: "alice".into(),
+        body: "mine".into(),
+        discussion_id: "disc-1".into(),
+        ..Comment::default()
+    }]);
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Open { id: 42 }), &inv).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
+
+    // The Settings secret is replaced by another account: the very next reply
+    // uses the new account and is labelled with it, without a reload.
+    mock.set_secret(TOKEN_GITCODE, "bob_pat");
+    plugin.handle("comments", msg(ViewMessage::Reply { comment_id: 42, body: "hi".into() }), &inv).unwrap();
+    let requests = mock.requests();
+    let user = requests.iter().find(|r| r.url.ends_with("/user")).expect("reply re-checks the login for its label");
+    assert_eq!(user.timeout_ms, Some(crate::api::LOGIN_TIMEOUT_MS));
+    assert!(
+        mock.tasks().iter().any(|t| t.title == "Posting review reply" && t.ended),
+        "the reply runs inside a host task that ends with the action: {:?}",
+        mock.tasks()
+    );
+    let post = requests.into_iter().find(|r| r.method.eq_ignore_ascii_case("POST")).expect("reply POST");
+    assert_eq!(bearer_of(&post), Some("bob_pat"));
+    let cs = stored_comments();
+    assert_eq!(cs[0].replies.len(), 1);
+    assert_eq!(cs[0].replies[0].author, "bob", "the reply is labelled with the account that posted it");
+    assert_eq!(stored_meta().me.as_deref(), Some("bob"));
+
+    // Editing is judged against the current account too: as bob, alice's
+    // comment cannot be edited...
+    plugin.handle("comments", msg(ViewMessage::Edit { comment_id: 42, body: "hijack".into() }), &inv).unwrap();
+    assert_eq!(mock.requests().iter().filter(|r| r.method.eq_ignore_ascii_case("PATCH")).count(), 0);
+    let last: String = mock.view_messages().last().unwrap().1.clone();
+    match serde_json::from_str::<ViewSnapshot>(&last).unwrap() {
+        ViewSnapshot::Detail(d) => {
+            assert!(d.error.as_deref().is_some_and(|e| e.contains("only edit your own comments")), "{:?}", d.error);
+            assert_eq!(d.raw_body, "mine");
+        }
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+    // ...and back as alice the edit is allowed and sent with alice's secret.
+    mock.set_secret(TOKEN_GITCODE, "alice_pat");
+    plugin.handle("comments", msg(ViewMessage::Edit { comment_id: 42, body: "updated".into() }), &inv).unwrap();
+    let patch = mock.requests().into_iter().find(|r| r.method.eq_ignore_ascii_case("PATCH")).expect("PATCH");
+    assert_eq!(bearer_of(&patch), Some("alice_pat"));
+    assert_eq!(stored_comments()[0].body, "updated");
+    assert_eq!(stored_meta().me.as_deref(), Some("alice"));
+}
+
+#[test]
+fn remote_token_rotation_updates_scoped_secret_and_identity() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    let repo = |url: &str| {
+        vec![openidea_plugin::RepositoryInfo {
+            root: "/project".into(),
+            branch: Some("pr-7".into()),
+            remotes: vec![("origin".into(), url.to_owned())],
+            ..Default::default()
+        }]
+    };
+    mock.set_vcs_repositories(repo("https://oauth2:alice_token@gitcode.com/o/r.git"));
+    let source = remote_info("https://gitcode.com/o/r.git").unwrap();
+    let scoped = source_secret_name(&state_scope(), &source);
+    mock.declare_secret(&scoped);
+    mock.on_fetch(|req| {
+        let auth = bearer_of(req).unwrap_or("");
+        let login = match auth {
+            "alice_token" | "settings_pat" => "alice",
+            "bob_token" => "bob",
+            _ => {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: b"denied".to_vec(),
+                });
+            }
+        };
+        if req.url.ends_with("/user") {
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        if req.url.ends_with("/pulls/7") {
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        json_ok("[]")
+    });
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 0 review comments from PR #7"), "{result}");
+    assert_eq!(stored_meta().me.as_deref(), Some("alice"));
+    assert_eq!(stored_meta().source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(scoped.as_str()));
+    assert!(mock.requests().iter().all(|r| bearer_of(r) == Some("alice_token")));
+    assert!(
+        mock.storage().values().all(|v| !v.contains("alice_token")),
+        "the remote URL token leaked into persisted state"
+    );
+    // The scoped entry really holds ALICE's token: a request built from the
+    // persisted source (not the in-memory URL token) authenticates as ALICE.
+    assert!(openidea_plugin::host::secret_is_set(&scoped), "the remote token is stored in the scoped entry");
+    let stored = stored_meta().source.clone().expect("stored source");
+    assert_eq!(stored.token_secret.as_deref(), Some(scoped.as_str()));
+    api_get("https://api.gitcode.com/api/v5/user", None, &stored).unwrap();
+    assert_eq!(
+        bearer_of(mock.requests().last().unwrap()),
+        Some("alice_token"),
+        "a request through the persisted source uses the stored ALICE token"
+    );
+
+    // The remote URL rotates to Bob's token: the next reload overwrites this
+    // project + source's entry and re-derives the cached login.
+    mock.set_vcs_repositories(repo("https://oauth2:bob_token@gitcode.com/o/r.git"));
+    let before = mock.requests().len();
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 0 review comments from PR #7"), "{result}");
+    assert_eq!(stored_meta().me.as_deref(), Some("bob"));
+    assert_eq!(stored_meta().source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(scoped.as_str()));
+    assert!(mock.requests()[before..].iter().all(|r| bearer_of(r) == Some("bob_token")));
+    assert!(
+        mock.storage().values().all(|v| !v.contains("bob_token") && !v.contains("alice_token")),
+        "a rotated remote URL token leaked into persisted state"
+    );
+    // The rotation really overwrote the scoped entry: a request through the
+    // persisted source now authenticates as BOB, not the previous ALICE.
+    assert!(openidea_plugin::host::secret_is_set(&scoped), "the rotated remote token overwrites the scoped entry");
+    let stored = stored_meta().source.clone().expect("stored source");
+    assert_eq!(stored.token_secret.as_deref(), Some(scoped.as_str()));
+    api_get("https://api.gitcode.com/api/v5/user", None, &stored).unwrap();
+    assert_eq!(
+        bearer_of(mock.requests().last().unwrap()),
+        Some("bob_token"),
+        "a request through the persisted source uses the rotated BOB token"
+    );
+
+    // The remote loses its token: the scoped entry is dropped and the load
+    // falls back to the Settings secret instead of the stale URL token.
+    mock.set_vcs_repositories(repo("https://gitcode.com/o/r.git"));
+    mock.set_secret(TOKEN_GITCODE, "settings_pat");
+    let before = mock.requests().len();
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 0 review comments from PR #7"), "{result}");
+    assert!(!openidea_plugin::host::secret_is_set(&scoped), "a remote without a token drops the stale entry");
+    assert_eq!(stored_meta().source.as_ref().and_then(|s| s.token_secret.as_deref()), None);
+    assert_eq!(stored_meta().me.as_deref(), Some("alice"));
+    assert!(!mock.requests()[before..].is_empty());
+    assert!(mock.requests()[before..].iter().all(|r| bearer_of(r) == Some("settings_pat")));
+    assert!(
+        mock.storage().values().all(|v| !v.contains("bob_token") && !v.contains("alice_token")),
+        "a removed remote token must not stay in persisted state"
+    );
+}
+
+#[test]
+fn set_source_without_token_drops_the_sources_scoped_token() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_secret(TOKEN_GITCODE, "settings_pat");
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("main".into()),
+        remotes: vec![("origin".into(), "https://gitcode.com/fork/r.git".into())],
+        ..Default::default()
+    }]);
+    let source = remote_info("https://gitcode.com/o/r.git").unwrap();
+    let scoped = source_secret_name(&state_scope(), &source);
+    mock.declare_secret(&scoped);
+    mock.on_fetch(|req| {
+        let auth = bearer_of(req).unwrap_or("");
+        let login = match auth {
+            "alice_token" => "alice",
+            "settings_pat" => "carol",
+            _ => {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: b"denied".to_vec(),
+                });
+            }
+        };
+        if req.url.ends_with("/user") {
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        if req.url.ends_with("/pulls/7") {
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        json_ok("[]")
+    });
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+
+    // Set source with a token URL pins the source and stores the token under
+    // this project + source's entry only.
+    mock.answer_next_prompt(Some(&["https://oauth2:alice_token@gitcode.com/o/r/pulls/7"]));
+    let result = plugin.run_command("set-source", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Source set to GitCode o/r PR #7"), "{result}");
+    let meta = stored_meta();
+    assert_eq!(meta.source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(scoped.as_str()));
+    assert!(openidea_plugin::host::secret_is_set(&scoped));
+    assert_eq!(meta.me.as_deref(), Some("alice"));
+    assert!(mock.requests().iter().all(|r| bearer_of(r) == Some("alice_token")));
+
+    // Pasting the same URL without a token drops this source's stored entry:
+    // requests fall back to the Settings secret and the login follows it.
+    mock.answer_next_prompt(Some(&["https://gitcode.com/o/r/pulls/7"]));
+    let before = mock.requests().len();
+    let result = plugin.run_command("set-source", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Source set to GitCode o/r PR #7"), "{result}");
+    assert!(!openidea_plugin::host::secret_is_set(&scoped));
+    assert_eq!(stored_meta().source.as_ref().and_then(|s| s.token_secret.as_deref()), None);
+    assert_eq!(stored_meta().me.as_deref(), Some("carol"));
+    assert!(!mock.requests()[before..].is_empty());
+    assert!(mock.requests()[before..].iter().all(|r| bearer_of(r) == Some("settings_pat")));
+}
+
+#[test]
+fn set_source_url_token_requires_a_storable_secret_entry() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("main".into()),
+        remotes: vec![("origin".into(), "https://gitcode.com/o/r.git".into())],
+        ..Default::default()
+    }]);
+    // The `source/<entry>` secret cannot be stored (keychain unavailable or
+    // entry not allowed): refuse the token instead of silently using another
+    // credential or continuing without it — and leave the previous pinned
+    // source and its cached comments untouched.
+    seed_meta(Meta {
+        pr: Some(7),
+        source: Some(gitcode_source()),
+        forced_pr: Some(7),
+        me: Some("alice".into()),
+        branch: Some("main".into()),
+        ..Meta::default()
+    });
+    seed_comments(vec![Comment {
+        comment_id: 42,
+        path: "src/a.rs".into(),
+        line: 5,
+        author: "alice".into(),
+        body: "kept".into(),
+        ..Comment::default()
+    }]);
+    let before_storage = mock.storage();
+    mock.answer_next_prompt(Some(&["https://oauth2:alice_token@gitcode.com/r/s/pulls/9"]));
+    let mut plugin = PrReviewLens::default();
+    let err = plugin.run_command("set-source", &mock.invocation(), None).unwrap_err().to_string();
+    assert!(err.contains("could not store this source's token in the host secret store"), "{err}");
+    let meta = stored_meta();
+    assert_eq!(
+        meta.source.as_ref().map(|s| (s.owner.clone(), s.repo.clone())),
+        Some(("o".to_owned(), "r".to_owned())),
+        "a failed Set source must not replace the previous pinned source"
+    );
+    assert_eq!(meta.forced_pr, Some(7));
+    let comments = stored_comments();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].body, "kept", "a failed Set source must not wipe cached comments");
+    assert_eq!(mock.storage(), before_storage, "a failed Set source must not write storage");
+    assert!(mock.requests().is_empty(), "no request may be made without the credential");
+    assert!(mock.storage().values().all(|v| !v.contains("alice_token")));
+}
+
+#[test]
+fn pinned_plain_source_follows_same_repo_remote_token_rotation() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    let repo = |url: &str| {
+        vec![openidea_plugin::RepositoryInfo {
+            root: "/project".into(),
+            branch: Some("pr-7".into()),
+            remotes: vec![("origin".into(), url.to_owned())],
+            ..Default::default()
+        }]
+    };
+    mock.set_vcs_repositories(repo("https://oauth2:alice_token@gitcode.com/o/r.git"));
+    let source = remote_info("https://gitcode.com/o/r.git").unwrap();
+    let scoped = source_secret_name(&state_scope(), &source);
+    mock.declare_secret(&scoped);
+    mock.on_fetch(|req| {
+        let auth = bearer_of(req).unwrap_or("");
+        let login = match auth {
+            "alice_token" => "alice",
+            "bob_token" => "bob",
+            "settings_pat" => "carol",
+            _ => {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: b"denied".to_vec(),
+                });
+            }
+        };
+        if req.url.ends_with("/user") {
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        if req.url.ends_with("/pulls/7") {
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        json_ok("[]")
+    });
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    // Set source with a plain URL: it owns no token, so the harvested remote
+    // token is never frozen into the pinned source.
+    mock.answer_next_prompt(Some(&["https://gitcode.com/o/r/pulls/7"]));
+    let result = plugin.run_command("set-source", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Source set to GitCode o/r PR #7"), "{result}");
+    let meta = stored_meta();
+    assert!(meta.source_pinned);
+    assert!(!meta.source_token_explicit, "a plain Set source does not own a token");
+    assert_eq!(meta.source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(scoped.as_str()));
+    assert_eq!(meta.me.as_deref(), Some("alice"));
+    assert!(mock.requests().iter().all(|r| bearer_of(r) == Some("alice_token")));
+
+    // The remote URL rotates to Bob: the pinned source follows it.
+    mock.set_vcs_repositories(repo("https://oauth2:bob_token@gitcode.com/o/r.git"));
+    let before = mock.requests().len();
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 0 review comments from PR #7"), "{result}");
+    let meta = stored_meta();
+    assert!(meta.source_pinned, "reload keeps the pin");
+    assert!(!meta.source_token_explicit);
+    assert_eq!(meta.source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(scoped.as_str()));
+    assert_eq!(meta.me.as_deref(), Some("bob"));
+    assert!(!mock.requests()[before..].is_empty());
+    assert!(mock.requests()[before..].iter().all(|r| bearer_of(r) == Some("bob_token")));
+
+    // The remote loses its token: the harvested entry is dropped and the
+    // Settings secret applies.
+    mock.set_vcs_repositories(repo("https://gitcode.com/o/r.git"));
+    mock.set_secret(TOKEN_GITCODE, "settings_pat");
+    let before = mock.requests().len();
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 0 review comments from PR #7"), "{result}");
+    assert!(!openidea_plugin::host::secret_is_set(&scoped));
+    let meta = stored_meta();
+    assert_eq!(meta.source.as_ref().and_then(|s| s.token_secret.as_deref()), None);
+    assert_eq!(meta.me.as_deref(), Some("carol"));
+    assert!(!mock.requests()[before..].is_empty());
+    assert!(mock.requests()[before..].iter().all(|r| bearer_of(r) == Some("settings_pat")));
+}
+
+#[test]
+fn deleting_the_scoped_secret_falls_back_to_the_same_repo_remote() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("pr-7".into()),
+        remotes: vec![(
+            "origin".into(),
+            "https://oauth2:alice_token@gitcode.com/o/r.git".into(),
+        )],
+        ..Default::default()
+    }]);
+    let source = remote_info("https://gitcode.com/o/r.git").unwrap();
+    let scoped = source_secret_name(&state_scope(), &source);
+    mock.declare_secret(&scoped);
+    mock.on_fetch(|req| {
+        let auth = bearer_of(req).unwrap_or("");
+        let login = match auth {
+            "alice_token" => "alice",
+            "bob_token" => "bob",
+            _ => {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: b"denied".to_vec(),
+                });
+            }
+        };
+        if req.url.ends_with("/user") {
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        if req.url.ends_with("/pulls/7") {
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        json_ok("[]")
+    });
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    // Set source supplies Bob's token: it wins over the same-repo remote.
+    mock.answer_next_prompt(Some(&["https://oauth2:bob_token@gitcode.com/o/r/pulls/7"]));
+    let result = plugin.run_command("set-source", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Source set to GitCode o/r PR #7"), "{result}");
+    let meta = stored_meta();
+    assert!(meta.source_token_explicit);
+    assert_eq!(meta.me.as_deref(), Some("bob"));
+    assert!(mock.requests().iter().all(|r| bearer_of(r) == Some("bob_token")));
+
+    // The user removes the scoped entry in Settings: the next Reload falls
+    // back to the same-repo remote instead of the vanished token.
+    assert!(openidea_plugin::host::secret_delete(&scoped).is_ok());
+    let before = mock.requests().len();
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 0 review comments from PR #7"), "{result}");
+    let meta = stored_meta();
+    assert!(!meta.source_token_explicit, "the explicit token is gone; the source follows the remote again");
+    assert_eq!(meta.source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(scoped.as_str()));
+    assert_eq!(meta.me.as_deref(), Some("alice"));
+    assert!(!mock.requests()[before..].is_empty());
+    assert!(mock.requests()[before..].iter().all(|r| bearer_of(r) == Some("alice_token")));
+    assert!(openidea_plugin::host::secret_is_set(&scoped), "the remote token is stored again");
+}
+
+#[test]
+fn reload_fails_when_the_url_token_cannot_be_stored() {
+    const ALICE: &str = "alice_token";
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("pr-7".into()),
+        remotes: vec![("origin".into(), format!("https://oauth2:{ALICE}@gitcode.com/o/r.git"))],
+        ..Default::default()
+    }]);
+    // `source/<entry>` is not storable (keychain unavailable / undeclared):
+    // the load must fail instead of committing a source that would later
+    // write with another credential.
+    mock.on_fetch(|req| {
+        if bearer_of(req) == Some(ALICE) {
+            json_ok("[]")
+        } else {
+            Ok(openidea_plugin::HttpResponse { status: 401, headers: Vec::new(), body: b"denied".to_vec() })
+        }
+    });
+    let mut plugin = PrReviewLens::default();
+    let err = plugin.run_command("reload", &mock.invocation(), None).unwrap_err().to_string();
+    assert!(err.contains("could not store the token from the repository URL in the host secret store"), "{err}");
+    let meta = stored_meta();
+    assert!(meta.source.is_none(), "a failed load must not commit the source: {meta:?}");
+    assert!(meta.pr.is_none());
+    assert!(meta.me.is_none());
+    assert_eq!(
+        meta.failed_branch.as_deref(),
+        Some("pr-7"),
+        "a credential-store failure stops automatic retries on this branch"
+    );
+    assert!(mock.storage().values().all(|v| !v.contains(ALICE)), "the token leaked into persisted state");
+    assert!(!mock.requests().is_empty(), "the load must fetch with the URL token before failing to store it");
+    assert!(mock.requests().iter().all(|r| bearer_of(r) == Some(ALICE)));
+}
+
+#[test]
+fn failed_reload_after_remote_token_rotation_keeps_previous_credential_and_identity() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const ALICE: &str = "alice_token";
+    const BOB: &str = "bob_token";
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    let repo = |url: &str| {
+        vec![openidea_plugin::RepositoryInfo {
+            root: "/project".into(),
+            branch: Some("feat/x".into()),
+            remotes: vec![("origin".into(), url.to_owned())],
+            ..Default::default()
+        }]
+    };
+    mock.set_vcs_repositories(repo(&format!("https://oauth2:{ALICE}@gitcode.com/o/r.git")));
+    let source = remote_info("https://gitcode.com/o/r.git").unwrap();
+    let scoped = source_secret_name(&state_scope(), &source);
+    mock.declare_secret(&scoped);
+    let fail_list = Arc::new(AtomicBool::new(false));
+    let fail_flag = Arc::clone(&fail_list);
+    mock.on_fetch(move |req| {
+        let auth = bearer_of(req).unwrap_or("");
+        let login = match auth {
+            ALICE => "alice",
+            BOB => "bob",
+            _ => {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: b"denied".to_vec(),
+                });
+            }
+        };
+        if req.url.contains("/pulls?") {
+            if fail_flag.load(Ordering::SeqCst) {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 500,
+                    headers: Vec::new(),
+                    body: b"boom".to_vec(),
+                });
+            }
+            return json_ok(r#"[{"number":7,"state":"open","head":{"ref":"feat/x"}}]"#);
+        }
+        if req.url.ends_with("/user") {
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        if req.url.ends_with("/pulls/7") {
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        if req.url.contains("/pulls/7/comments") {
+            return json_ok(concat!(
+                r#"[{"id":11,"body":"parent","comment_type":"diff_comment","discussion_id":"disc-1","#,
+                r#""diff_file":"src/a.rs","diff_position":{"start_new_line":3},"user":{"login":"alice"}}]"#
+            ));
+        }
+        if req.method.eq_ignore_ascii_case("POST") && req.url.ends_with("/discussions/disc-1/comments") {
+            return json_ok(r#"{"id":99}"#);
+        }
+        json_ok("[]")
+    });
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 1 review comments from PR #7"), "{result}");
+    let meta = stored_meta();
+    assert_eq!(meta.me.as_deref(), Some("alice"));
+    assert_eq!(meta.source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(scoped.as_str()));
+
+    // The remote rotates to Bob, but the reload fails before committing (the
+    // PR lookup returns 500): the previous credential and cached identity stay.
+    mock.set_vcs_repositories(repo(&format!("https://oauth2:{BOB}@gitcode.com/o/r.git")));
+    fail_list.store(true, Ordering::SeqCst);
+    let before = mock.requests().len();
+    let err = plugin.run_command("reload", &inv, None).unwrap_err().to_string();
+    assert!(err.contains("500"), "{err}");
+    assert!(
+        mock.requests()[before..].iter().all(|r| bearer_of(r) == Some(BOB)),
+        "the failed load itself used the rotated token"
+    );
+    let meta = stored_meta();
+    assert_eq!(meta.me.as_deref(), Some("alice"), "a failed load must not change the cached identity");
+    assert_eq!(meta.source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(scoped.as_str()));
+    assert!(openidea_plugin::host::secret_is_set(&scoped));
+
+    // The next reply still posts with Alice's token and is labelled Alice.
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Open { id: 11 }), &inv).unwrap();
+    let before_reply = mock.requests().len();
+    plugin.handle("comments", msg(ViewMessage::Reply { comment_id: 11, body: "still alice".into() }), &inv).unwrap();
+    let after_reply = mock.requests();
+    let posted = after_reply[before_reply..]
+        .iter()
+        .find(|r| r.method.eq_ignore_ascii_case("POST"))
+        .expect("reply POST");
+    assert_eq!(bearer_of(posted), Some(ALICE), "the reply must use the last committed credential");
+    let cs = stored_comments();
+    let c = cs.iter().find(|c| c.comment_id == 11).expect("comment 11");
+    assert_eq!(c.replies.len(), 1);
+    assert_eq!(c.replies[0].author, "alice");
+    assert_eq!(stored_meta().me.as_deref(), Some("alice"));
+}
+
+#[test]
+fn load_replies_refreshes_the_cached_identity_after_an_account_change() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_secret(TOKEN_GITCODE, "alice_pat");
+    seed_meta(Meta {
+        pr: Some(7),
+        source: Some(gitcode_source()),
+        me: Some("alice".into()),
+        ..Meta::default()
+    });
+    seed_comments(vec![Comment {
+        comment_id: 42,
+        path: "src/a.rs".into(),
+        line: 3,
+        author: "alice".into(),
+        body: "parent".into(),
+        discussion_id: "disc-1".into(),
+        ..Comment::default()
+    }]);
+    mock.on_fetch(|req| {
+        if req.url.contains("/merge_requests/7/discussions") {
+            return json_ok(concat!(
+                r#"{"end_id":43,"end_system_id":42,"data":[{"id":"disc-1","notes":["#,
+                r#"{"id":42,"system":false,"author":{"username":"alice"},"body":"parent"},"#,
+                r#"{"id":43,"system":false,"author":{"username":"bob"},"body":"the reply"}"#,
+                r#"]}]}"#
+            ));
+        }
+        if req.url.ends_with("/user") {
+            let login = match bearer_of(req).unwrap_or("") {
+                "alice_pat" => "alice",
+                "bob_pat" => "bob",
+                _ => {
+                    return Ok(openidea_plugin::HttpResponse {
+                        status: 401,
+                        headers: Vec::new(),
+                        body: b"denied".to_vec(),
+                    });
+                }
+            };
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        json_ok("[]")
+    });
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    plugin.run_command("load-replies", &inv, None).unwrap().unwrap();
+    assert_eq!(stored_meta().me.as_deref(), Some("alice"));
+    assert_eq!(stored_comments()[0].replies.len(), 1);
+
+    // The Settings secret now belongs to another account: load-replies
+    // re-derives the login instead of keeping the cached one.
+    mock.set_secret(TOKEN_GITCODE, "bob_pat");
+    plugin.run_command("load-replies", &inv, None).unwrap().unwrap();
+    assert_eq!(stored_meta().me.as_deref(), Some("bob"));
+
+    // A credential the host rejects clears the cached identity rather than
+    // leaving a stale login behind.
+    mock.set_secret(TOKEN_GITCODE, "bad_pat");
+    plugin.run_command("load-replies", &inv, None).unwrap().unwrap();
+    assert_eq!(stored_meta().me, None);
+}
+
+#[test]
+fn github_url_token_is_scoped_to_project_and_source() {
+    const REMOTE_GH_PAT: &str = "gh_url_token";
+    const SOURCE_TOKEN: &str = "gh_pasted_token";
+    const PROJECT_B_TOKEN: &str = "project_b_github_token";
+    const SETTINGS_GH: &str = "gh_settings_sentinel";
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.github.com", "project.read", "vcs.read",
+    ]);
+    mock.set_secret(TOKEN_GH, SETTINGS_GH);
+    let repo = |root: &str, url: &str| openidea_plugin::RepositoryInfo {
+        root: root.into(),
+        branch: Some("pr-7".into()),
+        remotes: vec![("origin".into(), url.to_owned())],
+        ..Default::default()
+    };
+    let project_b_url = format!("https://oauth2:{PROJECT_B_TOKEN}@github.com/o/r.git");
+    mock.set_vcs_repositories(vec![
+        repo("/project", &format!("https://oauth2:{REMOTE_GH_PAT}@github.com/o/r.git")),
+        repo("/project-b", &project_b_url),
+    ]);
+    let source = github_source();
+    let scoped = source_secret_name(&state_scope(), &source);
+    mock.declare_secret(&scoped);
+    mock.on_fetch(|req| {
+        let auth = bearer_of(req).unwrap_or("");
+        if auth != REMOTE_GH_PAT
+            && auth != SOURCE_TOKEN
+            && auth != PROJECT_B_TOKEN
+            && auth != SETTINGS_GH
+        {
+            return Ok(openidea_plugin::HttpResponse { status: 401, headers: Vec::new(), body: b"denied".to_vec() });
+        }
+        if req.url.ends_with("/pulls/7") {
+            let accept = req
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("accept"))
+                .map(|(_, value)| value.as_str())
+                .unwrap_or("");
+            if accept.contains("diff") {
+                return json_ok("");
+            }
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        if req.url.ends_with("/user") {
+            return json_ok(r#"{"login":"settings"}"#);
+        }
+        json_ok("[]")
+    });
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    let leaked = |token: &str| mock.storage().values().any(|v| v.contains(token));
+
+    // 1. A GitHub remote URL token is stored under this project + source only.
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 0 review comments from PR #7"), "{result}");
+    let meta = stored_meta();
+    assert!(!meta.source_token_explicit);
+    assert_eq!(meta.source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(scoped.as_str()));
+    assert!(openidea_plugin::host::secret_is_set(&scoped));
+    assert!(!mock.requests().is_empty());
+    assert!(mock.requests().iter().all(|r| bearer_of(r) == Some(REMOTE_GH_PAT)));
+    assert!(!leaked(REMOTE_GH_PAT), "a GitHub URL token leaked into persisted state");
+    api_get("https://api.github.com/user", None, &github_source()).unwrap();
+    assert_eq!(
+        bearer_of(mock.requests().last().unwrap()),
+        Some(SETTINGS_GH),
+        "the plugin-wide gh secret is untouched"
+    );
+
+    // 2. Set source with a token URL: the token is scoped to this source and
+    // wins over the remote.
+    mock.answer_next_prompt(Some(&[&format!("https://oauth2:{SOURCE_TOKEN}@github.com/o/r/pulls/7")]));
+    let before = mock.requests().len();
+    let result = plugin.run_command("set-source", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Source set to GitHub o/r PR #7"), "{result}");
+    let meta = stored_meta();
+    assert!(meta.source_token_explicit);
+    assert_eq!(meta.source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(scoped.as_str()));
+    assert!(!mock.requests()[before..].is_empty());
+    assert!(mock.requests()[before..].iter().all(|r| bearer_of(r) == Some(SOURCE_TOKEN)));
+    assert!(!leaked(SOURCE_TOKEN), "the Set source token leaked into persisted state");
+
+    // 2b. A second project with the same repository gets its own entry and
+    // uses its own remote token, never project A's Set source token.
+    mock.set_project_root(Some("/project-b"));
+    let inv_b = mock.invocation();
+    let scoped_b = source_secret_name(&state_scope(), &source);
+    assert_ne!(scoped_b, scoped, "the same repository in another project must use another entry");
+    mock.declare_secret(&scoped_b);
+    let before_b = mock.requests().len();
+    let result = plugin.run_command("reload", &inv_b, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 0 review comments from PR #7"), "{result}");
+    let meta_b = stored_meta();
+    assert_eq!(meta_b.source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(scoped_b.as_str()));
+    assert!(openidea_plugin::host::secret_is_set(&scoped_b));
+    assert!(openidea_plugin::host::secret_is_set(&scoped), "project A's entry is untouched");
+    assert!(!mock.requests()[before_b..].is_empty());
+    assert!(mock.requests()[before_b..].iter().all(|r| bearer_of(r) == Some(PROJECT_B_TOKEN)));
+    assert!(!leaked(PROJECT_B_TOKEN), "project B's URL token leaked into persisted state");
+
+    // 2c. Back in project A: its own explicit token is used again, not B's.
+    mock.set_project_root(Some("/project"));
+    let inv = mock.invocation();
+    let before_a = mock.requests().len();
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 0 review comments from PR #7"), "{result}");
+    let meta_a = stored_meta();
+    assert_eq!(meta_a.source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(scoped.as_str()));
+    assert!(!mock.requests()[before_a..].is_empty());
+    assert!(
+        mock.requests()[before_a..].iter().all(|r| bearer_of(r) == Some(SOURCE_TOKEN)),
+        "project A's Set source token must not be replaced by project B's"
+    );
+
+    // 3. With the remote token gone, a plain Set source drops the scoped entry
+    // and falls back to the gh Settings secret.
+    mock.set_vcs_repositories(vec![
+        repo("/project", "https://github.com/o/r.git"),
+        repo("/project-b", &project_b_url),
+    ]);
+    mock.answer_next_prompt(Some(&["https://github.com/o/r/pulls/7"]));
+    let before = mock.requests().len();
+    let result = plugin.run_command("set-source", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Source set to GitHub o/r PR #7"), "{result}");
+    assert!(!openidea_plugin::host::secret_is_set(&scoped), "a plain Set source drops the source's token");
+    let meta = stored_meta();
+    assert!(!meta.source_token_explicit);
+    assert_eq!(meta.source.as_ref().and_then(|s| s.token_secret.as_deref()), None);
+    assert!(!mock.requests()[before..].is_empty());
+    assert!(mock.requests()[before..].iter().all(|r| bearer_of(r) == Some(SETTINGS_GH)));
+    assert!(
+        !leaked(REMOTE_GH_PAT) && !leaked(SOURCE_TOKEN) && !leaked(PROJECT_B_TOKEN),
+        "no token may be persisted after a plain Set source"
+    );
+}
+
+#[test]
+fn opening_a_thread_refreshes_edit_affordance_after_account_change() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_secret(TOKEN_GITCODE, "alice_pat");
+    mock.on_fetch(|req| {
+        if req.url.ends_with("/user") {
+            let login = match bearer_of(req).unwrap_or("") {
+                "alice_pat" => "alice",
+                "bob_pat" => "bob",
+                _ => {
+                    return Ok(openidea_plugin::HttpResponse {
+                        status: 401,
+                        headers: Vec::new(),
+                        body: b"denied".to_vec(),
+                    });
+                }
+            };
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        json_ok("[]")
+    });
+    seed_meta(Meta { pr: Some(7), source: Some(gitcode_source()), me: Some("alice".into()), ..Meta::default() });
+    seed_comments(vec![
+        Comment {
+            comment_id: 42,
+            path: "src/a.rs".into(),
+            line: 5,
+            author: "alice".into(),
+            body: "alice's".into(),
+            discussion_id: "disc-1".into(),
+            ..Comment::default()
+        },
+        Comment {
+            comment_id: 43,
+            path: "src/b.rs".into(),
+            line: 6,
+            author: "bob".into(),
+            body: "bob's".into(),
+            discussion_id: "disc-2".into(),
+            ..Comment::default()
+        },
+    ]);
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    let detail_snapshot = |plugin: &mut PrReviewLens| -> DetailSnapshot {
+        plugin.handle("comments", msg(ViewMessage::SetFilter { filter: "all".into() }), &inv).unwrap();
+        let last = mock.view_messages().last().unwrap().1.clone();
+        match serde_json::from_str::<ViewSnapshot>(&last).unwrap() {
+            ViewSnapshot::Detail(d) => d,
+            other => panic!("expected detail snapshot, got {other:?}"),
+        }
+    };
+    // Rendering a thread schedules one bounded login re-check; firing the
+    // timer performs it outside render.
+    let fire_identity_refresh = |plugin: &mut PrReviewLens| {
+        let ev = mock
+            .fire_timer(crate::plugin::IDENTITY_TIMER)
+            .expect("rendering a thread frame must schedule the identity re-check");
+        plugin.handle_events(&[ev], &inv);
+    };
+    let last_detail = || -> DetailSnapshot {
+        let last = mock.view_messages().last().unwrap().1.clone();
+        match serde_json::from_str::<ViewSnapshot>(&last).unwrap() {
+            ViewSnapshot::Detail(d) => d,
+            other => panic!("expected detail snapshot, got {other:?}"),
+        }
+    };
+
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Open { id: 42 }), &inv).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
+    assert_eq!(
+        mock.timers().get(crate::plugin::IDENTITY_TIMER),
+        Some(&crate::plugin::IDENTITY_REFRESH_DELAY_MS),
+        "a thread render schedules the bounded identity re-check"
+    );
+    assert!(mock.requests().is_empty(), "render stays offline and only schedules the login re-check");
+    fire_identity_refresh(&mut plugin);
+    assert_eq!(mock.requests().len(), 1, "the timer performs one bounded login lookup");
+    assert_eq!(
+        mock.requests()[0].timeout_ms,
+        Some(crate::plugin::BEST_EFFORT_LOGIN_TIMEOUT_MS),
+        "the best-effort re-check is bounded well inside the 5 s event budget"
+    );
+    let d = detail_snapshot(&mut plugin);
+    assert_eq!(d.comment_id, 42);
+    assert!(d.is_mine, "as alice, alice's comment is editable");
+
+    // The Settings account is replaced by bob: the re-check patches the open
+    // snapshot with the new login without a reload.
+    mock.set_secret(TOKEN_GITCODE, "bob_pat");
+    plugin.handle("comments", msg(ViewMessage::Open { id: 43 }), &inv).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
+    fire_identity_refresh(&mut plugin);
+    assert_eq!(stored_meta().me.as_deref(), Some("bob"));
+    let d = last_detail();
+    assert_eq!(d.comment_id, 43);
+    assert!(d.is_mine, "the identity timer patches the open snapshot: as bob, bob's comment is editable");
+    let d = detail_snapshot(&mut plugin);
+    assert_eq!(d.comment_id, 43);
+    assert!(d.is_mine, "as bob, bob's comment is editable");
+
+    // Alice's thread is no longer editable as bob.
+    plugin.handle("comments", msg(ViewMessage::Open { id: 42 }), &inv).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
+    fire_identity_refresh(&mut plugin);
+    let d = detail_snapshot(&mut plugin);
+    assert_eq!(d.comment_id, 42);
+    assert!(!d.is_mine, "as bob, alice's comment is not editable");
+
+    // A failing login lookup keeps the last confirmed identity for the
+    // affordance; writes still re-check strictly and refuse.
+    mock.set_secret(TOKEN_GITCODE, "bad_pat");
+    plugin.handle("comments", msg(ViewMessage::Open { id: 43 }), &inv).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
+    fire_identity_refresh(&mut plugin);
+    assert_eq!(stored_meta().me.as_deref(), Some("bob"));
+    let d = detail_snapshot(&mut plugin);
+    assert_eq!(d.comment_id, 43);
+    assert!(d.is_mine);
+    let before_edit = mock.requests().len();
+    plugin.handle("comments", msg(ViewMessage::Edit { comment_id: 43, body: "changed".into() }), &inv).unwrap();
+    let after_edit = mock.requests();
+    assert!(
+        after_edit.iter().all(|r| !r.method.eq_ignore_ascii_case("PATCH")),
+        "edit must not send a PATCH when the login cannot be determined"
+    );
+    assert!(after_edit[before_edit..].iter().any(|r| r.url.ends_with("/user")), "edit re-checks the login");
+    let strict_user =
+        after_edit[before_edit..].iter().find(|r| r.url.ends_with("/user")).expect("edit re-checks the login");
+    assert_eq!(
+        strict_user.timeout_ms,
+        Some(crate::api::LOGIN_TIMEOUT_MS),
+        "the strict write-path lookup uses its own timeout inside a 60 s task"
+    );
+    assert!(
+        mock.tasks().iter().any(|t| t.title == "Saving review comment" && t.ended),
+        "edit runs inside a host task that ends with the action: {:?}",
+        mock.tasks()
+    );
+    let d = last_detail();
+    assert!(
+        d.error.as_deref().is_some_and(|e| e.contains("could not determine your login, so editing is disabled")),
+        "{:?}",
+        d.error
+    );
+    let stored = stored_comments();
+    let c43 = stored.iter().find(|c| c.comment_id == 43).unwrap();
+    assert_eq!(c43.body, "bob's", "a refused edit must not change the comment");
+
+    // Re-opening a thread after an account change rebuilds the frame; render
+    // still schedules a re-check that patches the open snapshot in place. The
+    // failed edit cleared the cached login (None), so alice's thread flips
+    // from not editable to editable when the timer confirms alice again.
+    mock.set_secret(TOKEN_GITCODE, "alice_pat");
+    mock.open_editor("/project/src/a.rs", "rust", "line\nline\nline\nline\nline\n", &[(5, 0, 5, 0)]);
+    plugin.run_command("show-comments", &inv, Some("5")).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
+    let before_reopen = last_detail();
+    assert_eq!(before_reopen.comment_id, 43);
+    assert!(!before_reopen.is_mine, "the cached login is still unknown before the re-check");
+    let messages_before = mock.view_messages().len();
+    fire_identity_refresh(&mut plugin);
+    assert_eq!(stored_meta().me.as_deref(), Some("alice"));
+    assert_eq!(
+        mock.view_messages().len(),
+        messages_before + 1,
+        "the timer patches the reopened thread's snapshot in place"
+    );
+    let d = last_detail();
+    assert_eq!(d.comment_id, 42);
+    assert!(d.is_mine, "re-opening the thread re-checks the login and patches its Edit affordance");
+    assert!(d.rev > before_reopen.rev, "the patched snapshot is a fresh revision: {} vs {}", d.rev, before_reopen.rev);
+}
+
+#[test]
+fn reopening_the_thread_already_on_screen_refreshes_its_edit_affordance() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_secret(TOKEN_GITCODE, "alice_pat");
+    mock.on_fetch(|req| {
+        if req.url.ends_with("/user") {
+            let login = match bearer_of(req).unwrap_or("") {
+                "alice_pat" => "alice",
+                "bob_pat" => "bob",
+                _ => {
+                    return Ok(openidea_plugin::HttpResponse {
+                        status: 401,
+                        headers: Vec::new(),
+                        body: b"denied".to_vec(),
+                    });
+                }
+            };
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        json_ok("[]")
+    });
+    seed_meta(Meta { pr: Some(7), source: Some(gitcode_source()), me: Some("alice".into()), ..Meta::default() });
+    seed_comments(vec![Comment {
+        comment_id: 42,
+        path: "src/a.rs".into(),
+        line: 5,
+        author: "alice".into(),
+        body: "mine".into(),
+        discussion_id: "disc-1".into(),
+        ..Comment::default()
+    }]);
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Open { id: 42 }), &inv).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
+    // The frame is now Detail(42). The Settings account changes while the
+    // thread stays on screen; re-opening the same thread must re-check the
+    // login and patch the snapshot even though the frame id is unchanged.
+    mock.set_secret(TOKEN_GITCODE, "bob_pat");
+    let requests_before = mock.requests().len();
+    let messages_before = mock.view_messages().len();
+    plugin.handle("comments", msg(ViewMessage::Open { id: 42 }), &inv).unwrap();
+    let requests = mock.requests();
+    let user = requests[requests_before..]
+        .iter()
+        .find(|r| r.url.ends_with("/user"))
+        .expect("re-opening the open thread re-checks the login");
+    assert_eq!(user.timeout_ms, Some(crate::plugin::BEST_EFFORT_LOGIN_TIMEOUT_MS));
+    assert_eq!(stored_meta().me.as_deref(), Some("bob"));
+    assert_eq!(mock.view_messages().len(), messages_before + 1, "the open snapshot is patched in place");
+    let last = mock.view_messages().last().unwrap().1.clone();
+    match serde_json::from_str::<ViewSnapshot>(&last).unwrap() {
+        ViewSnapshot::Detail(d) => {
+            assert_eq!(d.comment_id, 42);
+            assert!(!d.is_mine, "the re-opened snapshot reflects the new account");
+        }
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+}
+
+#[test]
+fn legacy_metadata_requires_one_reload_before_writes() {
+    const ALICE: &str = "alice_token";
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_secret(TOKEN_GITCODE, "bob_pat");
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("pr-7".into()),
+        remotes: vec![("origin".into(), format!("https://oauth2:{ALICE}@gitcode.com/o/r.git"))],
+        ..Default::default()
+    }]);
+    let source = remote_info("https://gitcode.com/o/r.git").unwrap();
+    let scoped = source_secret_name(&state_scope(), &source);
+    mock.declare_secret(&scoped);
+    mock.on_fetch(|req| {
+        let auth = bearer_of(req).unwrap_or("");
+        let login = match auth {
+            ALICE => "alice",
+            "bob_pat" => "bob",
+            _ => {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: b"denied".to_vec(),
+                });
+            }
+        };
+        if req.url.ends_with("/user") {
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        if req.method.eq_ignore_ascii_case("POST") && req.url.ends_with("/discussions/disc-1/comments") {
+            return json_ok(r#"{"id":99}"#);
+        }
+        if req.method.eq_ignore_ascii_case("PUT") {
+            return json_ok("{}");
+        }
+        if req.method.eq_ignore_ascii_case("POST") && req.url.ends_with("/pulls/7/comments") {
+            return json_ok(r#"{"id":55,"discussion_id":"disc-new"}"#);
+        }
+        if req.url.ends_with("/pulls/7/files") {
+            return json_ok(concat!(
+                r#"[{"filename":"src/a.rs","patch":{"new_path":"src/a.rs","#,
+                r#""diff":"@@ -1,4 +1,5 @@\n a\n b\n c\n d\n+added\n"}}]"#
+            ));
+        }
+        if req.url.ends_with("/pulls/7") {
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        if req.url.contains("/pulls/7/comments") {
+            return json_ok(concat!(
+                r#"[{"id":42,"body":"parent","comment_type":"diff_comment","discussion_id":"disc-1","#,
+                r#""diff_file":"src/a.rs","diff_position":{"start_new_line":5},"user":{"login":"alice"}}]"#
+            ));
+        }
+        json_ok("[]")
+    });
+    // Pre-1.3.1 metadata: no credential_epoch, no source_token_explicit, and a
+    // source without token_secret (1.3.0 fell back to the plugin-wide secret).
+    let scope = state_scope();
+    let legacy_meta = serde_json::json!({
+        "pr": 7,
+        "source": {"host": "GitCode", "owner": "o", "repo": "r", "url_token": null},
+        "forced_pr": null,
+        "me": "alice",
+        "branch": null,
+        "failed_branch": null
+    });
+    openidea_plugin::host::storage::set(&crate::state::meta_key(&scope), &legacy_meta.to_string()).unwrap();
+    seed_comments(vec![Comment {
+        comment_id: 42,
+        path: "src/a.rs".into(),
+        line: 5,
+        author: "alice".into(),
+        body: "parent".into(),
+        discussion_id: "disc-1".into(),
+        ..Comment::default()
+    }]);
+
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Open { id: 42 }), &inv).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
+    assert!(mock.requests().is_empty(), "epoch-0 state must not use a credential before Reload");
+
+    plugin.handle("comments", msg(ViewMessage::Reply { comment_id: 42, body: "hi".into() }), &inv).unwrap();
+    let last = mock.view_messages().last().unwrap().1.clone();
+    match serde_json::from_str::<ViewSnapshot>(&last).unwrap() {
+        ViewSnapshot::Detail(d) => {
+            assert!(d.error.as_deref().is_some_and(|e| e.contains("run Reload once after upgrading")), "{:?}", d.error);
+        }
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+    plugin.handle("comments", msg(ViewMessage::Edit { comment_id: 42, body: "updated".into() }), &inv).unwrap();
+    let last = mock.view_messages().last().unwrap().1.clone();
+    match serde_json::from_str::<ViewSnapshot>(&last).unwrap() {
+        ViewSnapshot::Detail(d) => {
+            assert!(d.error.as_deref().is_some_and(|e| e.contains("run Reload once after upgrading")), "{:?}", d.error);
+            assert_eq!(d.raw_body, "parent");
+        }
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+    // Resolving and new comments are refused from epoch-0 state too.
+    plugin.handle("comments", msg(ViewMessage::SetResolved { comment_id: 42, resolved: true }), &inv).unwrap();
+    let last = mock.view_messages().last().unwrap().1.clone();
+    match serde_json::from_str::<ViewSnapshot>(&last).unwrap() {
+        ViewSnapshot::Detail(d) => {
+            assert!(d.error.as_deref().is_some_and(|e| e.contains("run Reload once after upgrading")), "{:?}", d.error);
+        }
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+    assert!(!stored_comments()[0].resolved, "a refused resolve must not flip the cached thread");
+    mock.open_editor("/project/src/a.rs", "rust", "fn main() {}\n", &[(4, 0, 4, 0)]);
+    let err = plugin.run_command("add-comment", &inv, Some("5")).unwrap_err().to_string();
+    assert!(err.contains("run Reload once after upgrading"), "{err}");
+    let err = plugin.run_command("load-replies", &inv, None).unwrap_err().to_string();
+    assert!(err.contains("run Reload once after upgrading"), "{err}");
+    assert!(mock.requests().is_empty(), "no write or refresh may be sent from epoch-0 state");
+
+    // One Reload re-resolves the source under the scoped credential rules.
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 1 review comments from PR #7"), "{result}");
+    let meta = stored_meta();
+    assert_eq!(meta.credential_epoch, CREDENTIAL_EPOCH);
+    assert_eq!(meta.me.as_deref(), Some("alice"));
+    assert_eq!(meta.source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(scoped.as_str()));
+    assert!(!meta.source_token_explicit);
+    assert!(openidea_plugin::host::secret_is_set(&scoped));
+    assert!(mock.requests().iter().all(|r| bearer_of(r) == Some(ALICE)), "the reload must not use the stale bob_pat");
+    assert!(mock.storage().values().all(|v| !v.contains(ALICE)), "the token leaked into persisted state");
+
+    // Writes work again and use the re-resolved credential.
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Open { id: 42 }), &inv).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
+    let before = mock.requests().len();
+    plugin.handle("comments", msg(ViewMessage::Reply { comment_id: 42, body: "now alice".into() }), &inv).unwrap();
+    let after = mock.requests();
+    let posted = after[before..]
+        .iter()
+        .find(|r| r.method.eq_ignore_ascii_case("POST"))
+        .expect("reply POST");
+    assert_eq!(bearer_of(posted), Some(ALICE));
+    assert_eq!(stored_comments()[0].replies.last().unwrap().author, "alice");
+
+    // Resolve and new comments work again with the re-resolved credential.
+    plugin.handle("comments", msg(ViewMessage::SetResolved { comment_id: 42, resolved: true }), &inv).unwrap();
+    assert!(stored_comments()[0].resolved);
+    let all_requests = mock.requests();
+    let put = all_requests.iter().rev().find(|r| r.method.eq_ignore_ascii_case("PUT")).expect("resolve PUT");
+    assert_eq!(bearer_of(put), Some(ALICE));
+    mock.answer_next_prompt(Some(&["from the upgraded flow"]));
+    let before_add = mock.requests().len();
+    let result = plugin.run_command("add-comment", &inv, Some("5")).unwrap().unwrap();
+    assert!(result.contains("Comment posted on line 5"), "{result}");
+    let add_requests = mock.requests();
+    let posted = add_requests[before_add..]
+        .iter()
+        .find(|r| r.method.eq_ignore_ascii_case("POST"))
+        .expect("new comment POST");
+    assert_eq!(bearer_of(posted), Some(ALICE));
+    let cs = stored_comments();
+    let added = cs.iter().find(|c| c.comment_id == 55).expect("new comment");
+    assert_eq!(added.author, "alice");
+}
+
+#[test]
+fn reload_keeps_you_replies_when_the_account_changed() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const ALICE: &str = "alice_token";
+    const BOB: &str = "bob_token";
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_setting("refreshRepliesOnReload", "false");
+    let repo = |url: &str| {
+        vec![openidea_plugin::RepositoryInfo {
+            root: "/project".into(),
+            branch: Some("pr-7".into()),
+            remotes: vec![("origin".into(), url.to_owned())],
+            ..Default::default()
+        }]
+    };
+    mock.set_vcs_repositories(repo(&format!("https://oauth2:{ALICE}@gitcode.com/o/r.git")));
+    let source = remote_info("https://gitcode.com/o/r.git").unwrap();
+    let scoped = source_secret_name(&state_scope(), &source);
+    mock.declare_secret(&scoped);
+    let user_ok = Arc::new(AtomicBool::new(false));
+    let user_flag = Arc::clone(&user_ok);
+    mock.on_fetch(move |req| {
+        let auth = bearer_of(req).unwrap_or("");
+        let login = match auth {
+            ALICE => "alice",
+            BOB => "bob",
+            _ => {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: b"denied".to_vec(),
+                });
+            }
+        };
+        if req.url.ends_with("/user") {
+            if !user_flag.load(Ordering::SeqCst) {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 500,
+                    headers: Vec::new(),
+                    body: b"down".to_vec(),
+                });
+            }
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        if req.method.eq_ignore_ascii_case("POST") && req.url.ends_with("/discussions/disc-1/comments") {
+            return json_ok(r#"{"id":99}"#);
+        }
+        if req.url.ends_with("/pulls/7") {
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        if req.url.contains("/pulls/7/comments") {
+            return json_ok(concat!(
+                r#"[{"id":11,"body":"parent","comment_type":"diff_comment","discussion_id":"disc-1","#,
+                r#""diff_file":"src/a.rs","diff_position":{"start_new_line":3},"user":{"login":"alice"}}]"#
+            ));
+        }
+        json_ok("[]")
+    });
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+
+    // Alice loads, but the login lookup fails: meta.me stays unknown.
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 1 review comments from PR #7"), "{result}");
+    assert_eq!(stored_meta().me, None);
+
+    // A reply posted without a known login is labelled "you".
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Open { id: 11 }), &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Reply { comment_id: 11, body: "local".into() }), &inv).unwrap();
+    assert_eq!(stored_comments()[0].replies[0].author, "you");
+
+    // The remote rotates to Bob and the login lookup recovers: the same reload
+    // must not attribute the previous "you" reply to Bob.
+    mock.set_vcs_repositories(repo(&format!("https://oauth2:{BOB}@gitcode.com/o/r.git")));
+    user_ok.store(true, Ordering::SeqCst);
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 1 review comments from PR #7"), "{result}");
+    assert_eq!(stored_meta().me.as_deref(), Some("bob"));
+    let cs = stored_comments();
+    let c = cs.iter().find(|c| c.comment_id == 11).expect("comment 11");
+    assert_eq!(c.replies.len(), 1);
+    assert_eq!(c.replies[0].author, "you", "an old 'you' reply must not be relabelled to a different account");
+
+    // A second reload now sees meta.me == "bob" (rewritten by the first one):
+    // the stored "you" still names no account and must stay unattributed.
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 1 review comments from PR #7"), "{result}");
+    assert_eq!(stored_meta().me.as_deref(), Some("bob"));
+    let cs = stored_comments();
+    let c = cs.iter().find(|c| c.comment_id == 11).expect("comment 11");
+    assert_eq!(c.replies.len(), 1);
+    assert_eq!(c.replies[0].author, "you", "a later reload must not relabel an unattributed 'you' reply either");
+}
+
+#[test]
+fn reload_never_relabels_you_replies_even_when_the_same_account_is_confirmed() {
+    const ALICE: &str = "alice_token";
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_setting("refreshRepliesOnReload", "false");
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("pr-7".into()),
+        remotes: vec![("origin".into(), format!("https://oauth2:{ALICE}@gitcode.com/o/r.git"))],
+        ..Default::default()
+    }]);
+    let source = gitcode_source();
+    let scoped = source_secret_name(&state_scope(), &source);
+    mock.set_secret(&scoped, ALICE);
+    mock.on_fetch(|req| {
+        let auth = bearer_of(req).unwrap_or("");
+        if auth != ALICE {
+            return Ok(openidea_plugin::HttpResponse { status: 401, headers: Vec::new(), body: b"denied".to_vec() });
+        }
+        if req.url.ends_with("/user") {
+            return json_ok(r#"{"login":"alice"}"#);
+        }
+        if req.url.ends_with("/pulls/7") {
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        if req.url.contains("/pulls/7/comments") {
+            return json_ok(concat!(
+                r#"[{"id":11,"body":"parent","comment_type":"diff_comment","discussion_id":"disc-1","#,
+                r#""diff_file":"src/a.rs","diff_position":{"start_new_line":3},"user":{"login":"alice"}}]"#
+            ));
+        }
+        json_ok("[]")
+    });
+    seed_meta(Meta {
+        pr: Some(7),
+        source: Some(RemoteInfo { token_secret: Some(scoped.clone()), ..source }),
+        me: Some("alice".into()),
+        ..Meta::default()
+    });
+    seed_comments(vec![Comment {
+        comment_id: 11,
+        path: "src/a.rs".into(),
+        line: 3,
+        author: "alice".into(),
+        body: "parent".into(),
+        discussion_id: "disc-1".into(),
+        replies: vec![Reply { author: "you".into(), body: "local reply".into(), note_id: 0 }],
+        ..Comment::default()
+    }]);
+    let mut plugin = PrReviewLens::default();
+    let result = plugin.run_command("reload", &mock.invocation(), None).unwrap().unwrap();
+    assert!(result.contains("Loaded 1 review comments from PR #7"), "{result}");
+    assert_eq!(stored_meta().me.as_deref(), Some("alice"));
+    let cs = stored_comments();
+    let c = cs.iter().find(|c| c.comment_id == 11).expect("comment 11");
+    assert_eq!(c.replies.len(), 1);
+    assert_eq!(
+        c.replies[0].author, "you",
+        "'you' records no author, so even a confirmed login must not attribute the cached reply"
+    );
+    assert_eq!(c.replies[0].body, "local reply");
+}
+
+#[test]
+fn reload_never_relabels_you_replies_to_a_different_known_account() {
+    const ALICE: &str = "alice_token";
+    const BOB: &str = "bob_token";
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_setting("refreshRepliesOnReload", "false");
+    let repo = |url: &str| {
+        vec![openidea_plugin::RepositoryInfo {
+            root: "/project".into(),
+            branch: Some("pr-7".into()),
+            remotes: vec![("origin".into(), url.to_owned())],
+            ..Default::default()
+        }]
+    };
+    mock.set_vcs_repositories(repo(&format!("https://oauth2:{BOB}@gitcode.com/o/r.git")));
+    let source = gitcode_source();
+    let scoped = source_secret_name(&state_scope(), &source);
+    mock.declare_secret(&scoped);
+    mock.on_fetch(|req| {
+        let auth = bearer_of(req).unwrap_or("");
+        let login = match auth {
+            ALICE => "alice",
+            BOB => "bob",
+            _ => {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: b"denied".to_vec(),
+                });
+            }
+        };
+        if req.url.ends_with("/user") {
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        if req.url.ends_with("/pulls/7") {
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        if req.url.contains("/pulls/7/comments") {
+            return json_ok(concat!(
+                r#"[{"id":11,"body":"parent","comment_type":"diff_comment","discussion_id":"disc-1","#,
+                r#""diff_file":"src/a.rs","diff_position":{"start_new_line":3},"user":{"login":"alice"}}]"#
+            ));
+        }
+        json_ok("[]")
+    });
+    // The cached identity is a known account (alice) and so is the rotated
+    // remote token's (bob); the cached "you" reply predates both and records
+    // no author, so it must not be attributed to either.
+    seed_meta(Meta {
+        pr: Some(7),
+        source: Some(RemoteInfo { token_secret: Some(scoped.clone()), ..source }),
+        source_pinned: false,
+        me: Some("alice".into()),
+        ..Meta::default()
+    });
+    seed_comments(vec![Comment {
+        comment_id: 11,
+        path: "src/a.rs".into(),
+        line: 3,
+        author: "alice".into(),
+        body: "parent".into(),
+        discussion_id: "disc-1".into(),
+        replies: vec![Reply { author: "you".into(), body: "alice's local reply".into(), note_id: 0 }],
+        ..Comment::default()
+    }]);
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 1 review comments from PR #7"), "{result}");
+    assert_eq!(stored_meta().me.as_deref(), Some("bob"));
+    let cs = stored_comments();
+    let c = cs.iter().find(|c| c.comment_id == 11).expect("comment 11");
+    assert_eq!(c.replies.len(), 1);
+    assert_eq!(c.replies[0].author, "you", "alice's cached reply must not be attributed to bob");
+    // A second reload (bob -> bob) must not attribute it either.
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 1 review comments from PR #7"), "{result}");
+    let cs = stored_comments();
+    let c = cs.iter().find(|c| c.comment_id == 11).expect("comment 11");
+    assert_eq!(c.replies[0].author, "you");
+}
+
+#[test]
+fn add_comment_refreshes_identity_and_labels_with_the_posting_account() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_secret(TOKEN_GITCODE, "bob_pat");
+    mock.open_editor("/project/src/a.rs", "rust", "fn main() {}\n", &[(11, 0, 11, 0)]);
+    mock.on_fetch(|req| {
+        let auth = bearer_of(req).unwrap_or("");
+        if req.url.ends_with("/user") {
+            if auth == "bob_pat" {
+                return json_ok(r#"{"login":"bob"}"#);
+            }
+            return Ok(openidea_plugin::HttpResponse { status: 401, headers: Vec::new(), body: b"denied".to_vec() });
+        }
+        if req.method.eq_ignore_ascii_case("POST") && req.url.ends_with("/pulls/7/comments") {
+            return json_ok(r#"{"id":55,"discussion_id":"disc-new"}"#);
+        }
+        if req.url.ends_with("/pulls/comments/55") {
+            return Ok(openidea_plugin::HttpResponse { status: 404, headers: Vec::new(), body: b"not found".to_vec() });
+        }
+        json_ok("[]")
+    });
+    seed_meta(Meta { pr: Some(7), source: Some(gitcode_source()), me: Some("alice".into()), ..Meta::default() });
+    Store::open().set_diff(Some(DiffCache {
+        host: Host::GitCode,
+        repo: "o/r".into(),
+        pr: 7,
+        head_sha: "abc123".into(),
+        files: vec![ChangedFile { path: "src/a.rs".into(), lines: vec![12] }],
+    }));
+    mock.answer_next_prompt(Some(&["looks good"]));
+
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    plugin.render("comments", None, &inv).unwrap();
+    let result = plugin.run_command("add-comment", &inv, Some("12")).unwrap().unwrap();
+    assert!(result.contains("Comment posted on line 12"), "{result}");
+    let posted = mock.requests().into_iter().find(|r| r.method.eq_ignore_ascii_case("POST")).expect("POST");
+    assert_eq!(bearer_of(&posted), Some("bob_pat"), "the comment is posted with the active account's secret");
+    let cs = stored_comments();
+    assert_eq!(cs.len(), 1);
+    assert_eq!(cs[0].comment_id, 55);
+    assert_eq!(cs[0].author, "bob", "the new comment is labelled with the account that posted it");
+    assert_eq!(stored_meta().me.as_deref(), Some("bob"), "the cached identity follows the posting account");
+}
+
+#[test]
+fn reload_with_rejected_login_clears_cached_identity_and_hides_edit() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_setting("refreshRepliesOnReload", "false");
+    mock.set_secret(TOKEN_GITCODE, "bad_pat");
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("pr-7".into()),
+        remotes: vec![("origin".into(), "https://gitcode.com/o/r.git".into())],
+        ..Default::default()
+    }]);
+    mock.on_fetch(|req| {
+        if req.url.ends_with("/user") {
+            return Ok(openidea_plugin::HttpResponse { status: 401, headers: Vec::new(), body: b"denied".to_vec() });
+        }
+        if req.url.ends_with("/pulls/7") {
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        if req.url.contains("/pulls/7/comments") {
+            return json_ok(concat!(
+                r#"[{"id":11,"body":"parent","comment_type":"diff_comment","discussion_id":"disc-1","#,
+                r#""diff_file":"src/a.rs","diff_position":{"start_new_line":3},"user":{"login":"alice"}}]"#
+            ));
+        }
+        json_ok("[]")
+    });
+    seed_meta(Meta { pr: Some(7), source: Some(gitcode_source()), me: Some("alice".into()), ..Meta::default() });
+    seed_comments(vec![Comment {
+        comment_id: 11,
+        path: "src/a.rs".into(),
+        line: 3,
+        author: "alice".into(),
+        body: "parent".into(),
+        discussion_id: "disc-1".into(),
+        replies: vec![Reply { author: "you".into(), body: "local reply".into(), note_id: 0 }],
+        ..Comment::default()
+    }]);
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    // The login lookup is rejected: the old cached login must not survive the
+    // reload, and the cached "you" reply must not be attributed to it.
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 1 review comments from PR #7"), "{result}");
+    assert_eq!(stored_meta().me, None, "a rejected login clears the cached identity");
+    let cs = stored_comments();
+    let c = cs.iter().find(|c| c.comment_id == 11).expect("comment 11");
+    assert_eq!(c.replies.len(), 1);
+    assert_eq!(c.replies[0].author, "you");
+
+    // The thread offers no Edit affordance without a confirmed login...
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Open { id: 11 }), &inv).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::SetFilter { filter: "all".into() }), &inv).unwrap();
+    let last = mock.view_messages().last().unwrap().1.clone();
+    match serde_json::from_str::<ViewSnapshot>(&last).unwrap() {
+        ViewSnapshot::Detail(d) => assert!(!d.is_mine, "no confirmed login must not show the comment as editable"),
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+    // ...and Edit re-checks strictly, refusing instead of trusting a cached login.
+    plugin.handle("comments", msg(ViewMessage::Edit { comment_id: 11, body: "changed".into() }), &inv).unwrap();
+    assert_eq!(
+        mock.requests().iter().filter(|r| r.method.eq_ignore_ascii_case("PATCH")).count(),
+        0,
+        "an edit must not be sent when the login cannot be determined"
+    );
+    let last = mock.view_messages().last().unwrap().1.clone();
+    match serde_json::from_str::<ViewSnapshot>(&last).unwrap() {
+        ViewSnapshot::Detail(d) => assert!(
+            d.error.as_deref().is_some_and(|e| e.contains("could not determine your login, so editing is disabled")),
+            "{:?}",
+            d.error
+        ),
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+    assert_eq!(stored_comments()[0].body, "parent");
+}
+
+#[test]
+fn resolve_refreshes_the_edit_affordance_in_place() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_secret(TOKEN_GITCODE, "alice_pat");
+    mock.on_fetch(|req| {
+        if req.url.ends_with("/user") {
+            let login = match bearer_of(req).unwrap_or("") {
+                "alice_pat" => "alice",
+                "bob_pat" => "bob",
+                _ => {
+                    return Ok(openidea_plugin::HttpResponse {
+                        status: 401,
+                        headers: Vec::new(),
+                        body: b"denied".to_vec(),
+                    });
+                }
+            };
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        if req.method.eq_ignore_ascii_case("PUT") {
+            return json_ok("{}");
+        }
+        json_ok("[]")
+    });
+    seed_meta(Meta { pr: Some(7), source: Some(gitcode_source()), me: Some("alice".into()), ..Meta::default() });
+    seed_comments(vec![Comment {
+        comment_id: 42,
+        path: "src/a.rs".into(),
+        line: 5,
+        author: "alice".into(),
+        body: "mine".into(),
+        discussion_id: "disc-1".into(),
+        ..Comment::default()
+    }]);
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    plugin.render("comments", None, &inv).unwrap();
+    plugin.handle("comments", msg(ViewMessage::Open { id: 42 }), &inv).unwrap();
+    plugin.render("comments", None, &inv).unwrap();
+    assert_eq!(
+        mock.timers().get(crate::plugin::IDENTITY_TIMER),
+        Some(&crate::plugin::IDENTITY_REFRESH_DELAY_MS),
+        "a thread render schedules the bounded identity re-check"
+    );
+    let before_timer = mock.requests().len();
+    let ev = mock
+        .fire_timer(crate::plugin::IDENTITY_TIMER)
+        .expect("rendering a thread frame must schedule the identity re-check");
+    plugin.handle_events(&[ev], &inv);
+    let after_timer = mock.requests();
+    assert_eq!(after_timer.len(), before_timer + 1, "the timer performs exactly one login lookup");
+    assert!(after_timer[before_timer].url.ends_with("/user"));
+    assert_eq!(after_timer[before_timer].timeout_ms, Some(crate::plugin::BEST_EFFORT_LOGIN_TIMEOUT_MS));
+    plugin.handle("comments", msg(ViewMessage::SetFilter { filter: "all".into() }), &inv).unwrap();
+    let last = mock.view_messages().last().unwrap().1.clone();
+    match serde_json::from_str::<ViewSnapshot>(&last).unwrap() {
+        ViewSnapshot::Detail(d) => assert!(d.is_mine, "as alice, alice's comment is editable"),
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+
+    // The Settings account changes while the thread stays open. Resolving is
+    // authorized by the new credential, and the in-place snapshot must use the
+    // new login for its Edit affordance too.
+    mock.set_secret(TOKEN_GITCODE, "bob_pat");
+    let before = mock.requests().len();
+    plugin.handle("comments", msg(ViewMessage::SetResolved { comment_id: 42, resolved: true }), &inv).unwrap();
+    let after = mock.requests();
+    let put = after[before..].iter().find(|r| r.method.eq_ignore_ascii_case("PUT")).expect("resolve PUT");
+    assert_eq!(bearer_of(put), Some("bob_pat"));
+    let refresh = after[before..].iter().find(|r| r.url.ends_with("/user")).expect("resolve re-checks the login");
+    assert_eq!(refresh.timeout_ms, Some(crate::plugin::BEST_EFFORT_LOGIN_TIMEOUT_MS));
+    assert!(
+        mock.tasks().iter().any(|t| t.title == "Updating review thread" && t.ended),
+        "resolve runs inside a host task that ends with the action: {:?}",
+        mock.tasks()
+    );
+    assert!(stored_comments()[0].resolved);
+    assert_eq!(stored_meta().me.as_deref(), Some("bob"), "resolving re-checks the login behind the active credential");
+    let last = mock.view_messages().last().unwrap().1.clone();
+    match serde_json::from_str::<ViewSnapshot>(&last).unwrap() {
+        ViewSnapshot::Detail(d) => assert!(!d.is_mine, "the in-place snapshot must reflect the new account"),
+        other => panic!("expected detail snapshot, got {other:?}"),
+    }
+}
+
+#[test]
+fn pinned_plain_source_follows_same_repo_remote_token_case_insensitively() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    let repo = |url: &str| {
+        vec![openidea_plugin::RepositoryInfo {
+            root: "/project".into(),
+            branch: Some("pr-7".into()),
+            remotes: vec![("origin".into(), url.to_owned())],
+            ..Default::default()
+        }]
+    };
+    mock.set_vcs_repositories(repo("https://oauth2:alice_token@gitcode.com/Acme/Widget.git"));
+    let source = remote_info("https://gitcode.com/acme/widget.git").unwrap();
+    let scoped = source_secret_name(&state_scope(), &source);
+    mock.declare_secret(&scoped);
+    mock.on_fetch(|req| {
+        let auth = bearer_of(req).unwrap_or("");
+        let login = match auth {
+            "alice_token" => "alice",
+            "bob_token" => "bob",
+            "settings_pat" => "carol",
+            _ => {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: b"denied".to_vec(),
+                });
+            }
+        };
+        if req.url.ends_with("/user") {
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        if req.url.ends_with("/pulls/7") {
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        json_ok("[]")
+    });
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    // Set source with a plain lowercase URL while the remote uses different
+    // casing: the same repository must still follow the remote's token.
+    mock.answer_next_prompt(Some(&["https://gitcode.com/acme/widget/pulls/7"]));
+    let result = plugin.run_command("set-source", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Source set to GitCode acme/widget PR #7"), "{result}");
+    let meta = stored_meta();
+    assert!(meta.source_pinned);
+    assert!(!meta.source_token_explicit);
+    assert_eq!(
+        meta.source.as_ref().and_then(|s| s.token_secret.as_deref()),
+        Some(scoped.as_str()),
+        "the remote URL token is adopted even though owner/repo casing differs"
+    );
+    assert_eq!(meta.me.as_deref(), Some("alice"));
+    assert!(!mock.requests().is_empty());
+    assert!(mock.requests().iter().all(|r| bearer_of(r) == Some("alice_token")));
+
+    // Rotation is followed across the casing difference too.
+    mock.set_vcs_repositories(repo("https://oauth2:bob_token@gitcode.com/ACME/WIDGET.git"));
+    let before = mock.requests().len();
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 0 review comments from PR #7"), "{result}");
+    let meta = stored_meta();
+    assert!(!meta.source_token_explicit);
+    assert_eq!(meta.source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(scoped.as_str()));
+    assert_eq!(meta.me.as_deref(), Some("bob"));
+    assert!(!mock.requests()[before..].is_empty());
+    assert!(mock.requests()[before..].iter().all(|r| bearer_of(r) == Some("bob_token")));
+
+    // And removal: the harvested entry is dropped and Settings applies.
+    mock.set_vcs_repositories(repo("https://gitcode.com/acme/widget.git"));
+    mock.set_secret(TOKEN_GITCODE, "settings_pat");
+    let before = mock.requests().len();
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 0 review comments from PR #7"), "{result}");
+    assert!(!openidea_plugin::host::secret_is_set(&scoped));
+    let meta = stored_meta();
+    assert_eq!(meta.source.as_ref().and_then(|s| s.token_secret.as_deref()), None);
+    assert_eq!(meta.me.as_deref(), Some("carol"));
+    assert!(!mock.requests()[before..].is_empty());
+    assert!(mock.requests()[before..].iter().all(|r| bearer_of(r) == Some("settings_pat")));
+}
+
+#[test]
+fn plain_pinned_source_never_adopts_a_leftover_scoped_entry() {
+    const ALICE: &str = "alice_token";
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_secret(TOKEN_GITCODE, "settings_pat");
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("pr-7".into()),
+        remotes: vec![("origin".into(), "https://gitcode.com/fork/r.git".into())],
+        ..Default::default()
+    }]);
+    let source = gitcode_source();
+    let scoped = source_secret_name(&state_scope(), &source);
+    mock.declare_secret(&scoped);
+    mock.set_secret(&scoped, ALICE);
+    mock.on_fetch(|req| {
+        let auth = bearer_of(req).unwrap_or("");
+        let login = match auth {
+            ALICE => "alice",
+            "settings_pat" => "carol",
+            _ => {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: b"denied".to_vec(),
+                });
+            }
+        };
+        if req.url.ends_with("/user") {
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        if req.url.ends_with("/pulls/7") {
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        json_ok("[]")
+    });
+    // A pinned plain source o/r with no credential of its own; the remote
+    // points at another repository (fork/r), so the leftover source entry for
+    // o/r belongs to nothing this load resolved and must not be adopted.
+    seed_meta(Meta {
+        pr: Some(7),
+        source: Some(source.clone()),
+        source_pinned: true,
+        source_token_explicit: false,
+        me: Some("alice".into()),
+        ..Meta::default()
+    });
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    let result = plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(result.contains("Loaded 0 review comments from PR #7"), "{result}");
+    let meta = stored_meta();
+    assert_eq!(
+        meta.source.as_ref().and_then(|s| s.token_secret.as_deref()),
+        None,
+        "a plain pinned source must not adopt a leftover scoped entry"
+    );
+    assert_eq!(meta.me.as_deref(), Some("carol"), "the login follows the Settings credential");
+    assert!(!mock.requests().is_empty());
+    assert!(mock.requests().iter().all(|r| bearer_of(r) == Some("settings_pat")));
+    assert!(openidea_plugin::host::secret_is_set(&scoped), "the unrelated leftover entry is left untouched");
+}
+
+#[test]
+fn legacy_state_migrates_a_url_token_into_the_scoped_secret() {
+    const LEGACY_TOKEN: &str = "legacy_url_token_sentinel";
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read",
+    ]);
+    let scope = state_scope();
+    let legacy = crate::state::legacy_key(&scope);
+    let source = remote_info("https://gitcode.com/o/r.git").unwrap();
+    let scoped = source_secret_name(&scope, &source);
+    mock.declare_secret(&scoped);
+    mock.on_fetch(|_| json_ok(r#"{"login":"alice"}"#));
+    let blob = serde_json::json!({
+        "pr": 7,
+        "comments": null,
+        "source": {"host": "GitCode", "owner": "o", "repo": "r", "url_token": LEGACY_TOKEN},
+        "forced_pr": null,
+        "me": "alice",
+        "branch": null,
+        "failed_branch": null,
+        "diff": null
+    });
+    openidea_plugin::host::storage::set(&legacy, &blob.to_string()).unwrap();
+
+    let meta = Store::open().meta().clone();
+    let migrated = meta.source.clone().expect("migrated source");
+    assert_eq!(migrated.url_token, None, "a raw URL token must never be written into meta");
+    assert_eq!(migrated.token_secret.as_deref(), Some(scoped.as_str()));
+    assert!(meta.source_token_explicit, "a legacy Set source token is an explicit credential");
+    assert_eq!(meta.credential_epoch, 0, "the first Reload still re-resolves the legacy source");
+    assert!(openidea_plugin::host::secret_is_set(&scoped));
+    let storage = mock.storage();
+    assert!(!storage.contains_key(&legacy), "the legacy blob is deleted after migration");
+    assert!(
+        storage.values().all(|v| !v.contains(LEGACY_TOKEN)),
+        "the legacy URL token leaked into persisted state: {storage:?}"
+    );
+    // The migrated entry is usable through the scoped placeholder.
+    api_get("https://api.gitcode.com/api/v5/user", None, &migrated).unwrap();
+    assert_eq!(bearer_of(mock.requests().last().unwrap()), Some(LEGACY_TOKEN));
+}
+
+#[test]
+fn legacy_state_url_token_is_dropped_when_the_host_cannot_store_it() {
+    const LEGACY_TOKEN: &str = "legacy_url_token_sentinel_two";
+    let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+    let scope = state_scope();
+    let legacy = crate::state::legacy_key(&scope);
+    let blob = serde_json::json!({
+        "pr": 7,
+        "comments": null,
+        "source": {"host": "GitCode", "owner": "o", "repo": "r", "url_token": LEGACY_TOKEN},
+        "forced_pr": null,
+        "me": null,
+        "branch": null,
+        "failed_branch": null,
+        "diff": null
+    });
+    openidea_plugin::host::storage::set(&legacy, &blob.to_string()).unwrap();
+
+    let meta = Store::open().meta().clone();
+    let migrated = meta.source.clone().expect("migrated source");
+    assert_eq!(migrated.url_token, None);
+    assert_eq!(migrated.token_secret, None, "the token must not be kept when it cannot be stored");
+    assert!(!meta.source_token_explicit);
+    assert_eq!(meta.credential_epoch, 0);
+    let storage = mock.storage();
+    assert!(!storage.contains_key(&legacy));
+    assert!(
+        storage.values().all(|v| !v.contains(LEGACY_TOKEN)),
+        "an unstorable legacy URL token leaked into persisted state: {storage:?}"
+    );
+    assert!(!openidea_plugin::host::secret_is_set(&source_secret_name(&scope, &migrated)));
+}
+
+#[test]
+fn stored_meta_with_a_raw_url_token_is_sanitized_on_read() {
+    const TOKEN: &str = "raw_meta_token_sentinel";
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read",
+    ]);
+    let scope = state_scope();
+    let source = remote_info("https://gitcode.com/o/r.git").unwrap();
+    let scoped = source_secret_name(&scope, &source);
+    mock.declare_secret(&scoped);
+    mock.on_fetch(|_| json_ok(r#"{"login":"alice"}"#));
+    // 1.3.0's legacy migration copied a raw URL token into `meta:<scope>`.
+    let raw_meta = serde_json::json!({
+        "pr": 7,
+        "source": {"host": "GitCode", "owner": "o", "repo": "r", "url_token": TOKEN},
+        "source_pinned": true,
+        "forced_pr": null,
+        "me": "alice",
+        "branch": "main",
+        "failed_branch": null
+    });
+    openidea_plugin::host::storage::set(&crate::state::meta_key(&scope), &raw_meta.to_string()).unwrap();
+
+    let meta = Store::open().meta().clone();
+    let saved = meta.source.clone().expect("source");
+    assert_eq!(saved.url_token, None, "a raw token must never stay in persisted meta");
+    assert_eq!(saved.token_secret.as_deref(), Some(scoped.as_str()));
+    assert!(meta.source_token_explicit);
+    assert_eq!(meta.credential_epoch, 0, "pre-1.3.1 meta still needs one Reload before writes");
+    assert!(openidea_plugin::host::secret_is_set(&scoped));
+    let storage = mock.storage();
+    assert!(
+        storage.values().all(|v| !v.contains(TOKEN)),
+        "the raw token leaked into persisted state: {storage:?}"
+    );
+    // Any later update re-persists the stripped meta only.
+    Store::open().update_meta(|m| m.failed_branch = Some("pr-7".into()));
+    let storage = mock.storage();
+    assert!(storage.values().all(|v| !v.contains(TOKEN)), "{storage:?}");
+    // The migrated entry is usable through the scoped placeholder.
+    api_get("https://api.gitcode.com/api/v5/user", None, &saved).unwrap();
+    assert_eq!(bearer_of(mock.requests().last().unwrap()), Some(TOKEN));
+}
+
+#[test]
+fn bare_v010_legacy_state_token_is_removed_from_project_storage() {
+    const TOKEN: &str = "bare_state_token_sentinel";
+    let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+    // v0.1.0 wrote the bare `state` key before state was split per project.
+    let blob = serde_json::json!({
+        "pr": 7,
+        "comments": null,
+        "source": {"host": "GitCode", "owner": "o", "repo": "r", "url_token": TOKEN},
+        "forced_pr": null,
+        "me": null,
+        "branch": null,
+        "failed_branch": null,
+        "diff": null
+    });
+    openidea_plugin::host::storage::set("state", &blob.to_string()).unwrap();
+
+    // Any project-scoped access strips the raw token from the bare blob; the
+    // blob belongs to no project, so the token is not attributed to this one.
+    let meta = Store::open().meta().clone();
+    assert!(meta.source.is_none(), "bare v0.1.0 state is not attributed to whichever project opens");
+    let storage = mock.storage();
+    assert!(
+        storage.values().all(|v| !v.contains(TOKEN)),
+        "the v0.1.0 token stayed in storage: {storage:?}"
+    );
+    let bare = storage.get("state").expect("bare state blob kept for projectless reads");
+    assert!(bare.contains("\"url_token\":null"), "{bare}");
+    assert!(bare.contains("\"pr\":7"), "unrelated legacy fields survive: {bare}");
+
+    // Clear does not leave a token behind either.
+    openidea_plugin::host::storage::set("state", &blob.to_string()).unwrap();
+    Store::open().clear();
+    let storage = mock.storage();
+    assert!(storage.values().all(|v| !v.contains(TOKEN)), "{storage:?}");
+}
+
+#[test]
+fn set_source_to_another_repository_removes_the_previous_scoped_entry() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    mock.set_vcs_repositories(vec![openidea_plugin::RepositoryInfo {
+        root: "/project".into(),
+        branch: Some("main".into()),
+        remotes: vec![("origin".into(), "https://gitcode.com/o/r.git".into())],
+        ..Default::default()
+    }]);
+    let x = remote_info("https://gitcode.com/o/x.git").unwrap();
+    let y = remote_info("https://gitcode.com/o/y.git").unwrap();
+    let z = remote_info("https://gitcode.com/o/z.git").unwrap();
+    let name_x = source_secret_name(&state_scope(), &x);
+    let name_y = source_secret_name(&state_scope(), &y);
+    let name_z = source_secret_name(&state_scope(), &z);
+    mock.declare_secret(&name_x);
+    mock.declare_secret(&name_y);
+    mock.declare_secret(&name_z);
+    mock.on_fetch(|req| {
+        if req.url.ends_with("/user") {
+            return json_ok(r#"{"login":"alice"}"#);
+        }
+        if req.url.ends_with("/pulls/1") || req.url.ends_with("/pulls/2") {
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        json_ok("[]")
+    });
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    mock.answer_next_prompt(Some(&["https://oauth2:x_pat@gitcode.com/o/x/pulls/1"]));
+    plugin.run_command("set-source", &inv, None).unwrap().unwrap();
+    assert!(openidea_plugin::host::secret_is_set(&name_x));
+    assert_eq!(stored_meta().source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(name_x.as_str()));
+
+    // Pinning a different source with a token replaces the previous entry.
+    mock.answer_next_prompt(Some(&["https://oauth2:y_pat@gitcode.com/o/y/pulls/2"]));
+    plugin.run_command("set-source", &inv, None).unwrap().unwrap();
+    assert!(!openidea_plugin::host::secret_is_set(&name_x), "the previous source's entry is removed");
+    assert!(openidea_plugin::host::secret_is_set(&name_y));
+    assert_eq!(stored_meta().source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(name_y.as_str()));
+
+    // A plain URL for yet another repository also drops the previous entry.
+    mock.answer_next_prompt(Some(&["https://gitcode.com/o/z/pulls/3"]));
+    plugin.run_command("set-source", &inv, None).unwrap().unwrap();
+    assert!(!openidea_plugin::host::secret_is_set(&name_y), "the previous token entry is removed");
+    assert!(!openidea_plugin::host::secret_is_set(&name_z));
+    let meta = stored_meta();
+    assert_eq!(meta.source.as_ref().map(|s| s.repo.as_str()), Some("z"));
+    assert_eq!(meta.source.as_ref().and_then(|s| s.token_secret.as_deref()), None);
+}
+
+#[test]
+fn clear_command_removes_the_stored_scoped_entry() {
+    let mock = MockHost::install().with_capabilities(&["storage", "secrets", "project.read", "vcs.read"]);
+    let source = remote_info("https://gitcode.com/o/r.git").unwrap();
+    let scoped = source_secret_name(&state_scope(), &source);
+    mock.set_secret(&scoped, "x_pat");
+    seed_meta(Meta {
+        pr: Some(7),
+        source: Some(RemoteInfo { token_secret: Some(scoped.clone()), ..source }),
+        source_token_explicit: true,
+        me: Some("alice".into()),
+        ..Meta::default()
+    });
+    seed_comments(vec![Comment {
+        comment_id: 1,
+        path: "src/a.rs".into(),
+        line: 1,
+        author: "alice".into(),
+        body: "x".into(),
+        ..Comment::default()
+    }]);
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    plugin.run_command("clear", &inv, None).unwrap().unwrap();
+    assert!(!openidea_plugin::host::secret_is_set(&scoped), "clear drops the project's scoped token entry");
+    assert!(stored_comments().is_empty());
+    assert!(stored_meta().source.is_none());
+}
+
+#[test]
+fn reload_after_the_remote_repository_changes_removes_the_previous_scoped_entry() {
+    let mock = MockHost::install().with_capabilities(&[
+        "storage", "secrets", "net:api.gitcode.com", "project.read", "vcs.read",
+    ]);
+    let repo = |url: &str| {
+        vec![openidea_plugin::RepositoryInfo {
+            root: "/project".into(),
+            branch: Some("pr-7".into()),
+            remotes: vec![("origin".into(), url.to_owned())],
+            ..Default::default()
+        }]
+    };
+    mock.set_vcs_repositories(repo("https://oauth2:x_pat@gitcode.com/o/x.git"));
+    let x = remote_info("https://gitcode.com/o/x.git").unwrap();
+    let y = remote_info("https://gitcode.com/o/y.git").unwrap();
+    let name_x = source_secret_name(&state_scope(), &x);
+    let name_y = source_secret_name(&state_scope(), &y);
+    mock.declare_secret(&name_x);
+    mock.declare_secret(&name_y);
+    mock.on_fetch(|req| {
+        let login = match bearer_of(req).unwrap_or("") {
+            "x_pat" => "alice",
+            "y_pat" => "bob",
+            _ => {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: b"denied".to_vec(),
+                });
+            }
+        };
+        if req.url.ends_with("/user") {
+            return json_ok(&format!(r#"{{"login":"{login}"}}"#));
+        }
+        if req.url.ends_with("/pulls/7") {
+            return json_ok(r#"{"head":{"sha":"abc"}}"#);
+        }
+        json_ok("[]")
+    });
+    let mut plugin = PrReviewLens::default();
+    let inv = mock.invocation();
+    plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(openidea_plugin::host::secret_is_set(&name_x));
+    assert_eq!(stored_meta().source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(name_x.as_str()));
+
+    // The git remote now points at another repository with its own token.
+    mock.set_vcs_repositories(repo("https://oauth2:y_pat@gitcode.com/o/y.git"));
+    let before = mock.requests().len();
+    plugin.run_command("reload", &inv, None).unwrap().unwrap();
+    assert!(!openidea_plugin::host::secret_is_set(&name_x), "the previous repository's entry is removed");
+    assert!(openidea_plugin::host::secret_is_set(&name_y));
+    let meta = stored_meta();
+    assert_eq!(meta.source.as_ref().and_then(|s| s.token_secret.as_deref()), Some(name_y.as_str()));
+    assert_eq!(meta.me.as_deref(), Some("bob"));
+    let after = mock.requests();
+    assert!(!after[before..].is_empty());
+    assert!(after[before..].iter().all(|r| bearer_of(r) == Some("y_pat")));
+}
+
+#[test]
+fn plugin_manifest_declares_the_source_secret_group() {
+    let manifest = include_str!("../plugin.toml");
+    // Scoped tokens live under `source/<entry>`; the host only accepts names
+    // declared in contributes.secretGroups, so the manifest must match.
+    assert!(manifest.contains("[[contributes.secretGroups]]"), "manifest must declare a secret group");
+    let group_block = manifest
+        .split("[[contributes.secretGroups]]")
+        .nth(1)
+        .and_then(|rest| rest.split("\n[").next())
+        .expect("secretGroups table");
+    assert!(group_block.contains(&format!("name = \"{SOURCE_SECRET_GROUP}\"")), "{group_block}");
+    assert!(manifest.contains("engines.openidea = \"^1.26\""), "secretGroups need plugin API 1.26");
+    // Generated entry ids obey the host's entry-id rules for unusual names.
+    let names = [("Acme.Corp", "My_Repo"), ("///", ""), ("Ünïcode-owner", "répo.name"), (&"x".repeat(100), &"y".repeat(100))];
+    for (owner, repo) in names {
+        let info = RemoteInfo {
+            host: Host::GitHub,
+            owner: owner.to_owned(),
+            repo: repo.to_owned(),
+            url_token: None,
+            token_secret: None,
+        };
+        let entry = source_secret_entry("scope", &info);
+        assert!(!entry.is_empty() && entry.len() <= 64, "{entry}");
+        assert!(entry.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit()), "{entry}");
+        assert!(
+            entry.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')),
+            "{entry}"
+        );
     }
 }

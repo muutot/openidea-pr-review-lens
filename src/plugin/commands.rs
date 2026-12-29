@@ -1,4 +1,5 @@
 use crate::*;
+use super::IDENTITY_TIMER;
 use openidea_plugin::{Error, Event, Invocation, Plugin, host};
 
 impl Plugin for PrReviewLens {
@@ -16,13 +17,23 @@ impl Plugin for PrReviewLens {
                 result.map(Some)
             }
             "clear" => {
+                let stored_entry = self.store.meta().source.as_ref().and_then(|s| s.token_secret.clone());
                 self.reset_view_context();
                 self.clear();
                 host::refresh_view("comments");
+                // The pin is gone, so its scoped token entry is unreachable
+                // from this project: remove it instead of leaving a credential
+                // behind in Secret Groups.
+                if let Some(name) = stored_entry
+                    && host::secret_is_set(&name)
+                {
+                    super::remove_scoped_secret(&name)?;
+                }
                 Ok(Some("Cleared PR review comments.".into()))
             }
             "set-token" => Ok(Some(
-                "Set `gh` (GitHub) or `gitcode` (GitCode) in Settings › Plugins › PR Review Lens › Secrets. GitCode tokens in the remote URL are used automatically.".into(),
+                "Set `gh` (GitHub) or `gitcode` (GitCode) in Settings › Plugins › PR Review Lens › Secrets as the fallback token. Tokens embedded in a git remote URL or a Set source URL are used automatically and kept per project and source."
+                    .into(),
             )),
             "load-replies" => {
                 // Explicit command only: v4 discussions pagination is slow and
@@ -36,11 +47,20 @@ impl Plugin for PrReviewLens {
                 if source.host != Host::GitCode {
                     return Err(Error::Invalid("load-replies is only supported for GitCode".into()));
                 }
+                self.ensure_credential_scope()?;
+                // One task for the reply paging and the strict login re-check,
+                // so both fit the 60 s budget instead of the 5 s one.
+                let task = host::begin_task("Loading review replies", true);
                 let comments = self.store.comments().to_vec();
-                let (replies, visited, error) = self.gitcode_replies(&source, pr, &comments, None);
-                // Fetch the current user's login so locally-appended replies
-                // show the real GitCode name instead of "you". Best-effort.
-                let me = crate::api::gitcode_login(&source);
+                let (replies, visited, error) = self.gitcode_replies(&source, pr, &comments, Some(&task));
+                // A cancelled load commits nothing and does not re-check the login.
+                if task.is_cancelled() {
+                    return Err(Error::Invalid("cancelled".into()));
+                }
+                // Re-derive the current user's login with the credential in
+                // use, so locally-appended replies show the real GitCode name
+                // instead of "you" and a replaced account invalidates the cache.
+                self.refresh_me(&source);
                 let mut n = 0;
                 self.store.update_comments(|comments| {
                     for c in comments.iter_mut() {
@@ -50,9 +70,6 @@ impl Plugin for PrReviewLens {
                         }
                     }
                 });
-                if let Some(me) = me {
-                    self.store.update_meta(|m| m.me = Some(me));
-                }
                 self.invalidate_gutter_cache();
                 self.clear_error();
                 // Patch any already-open frame in place: the list's reply
@@ -81,15 +98,50 @@ impl Plugin for PrReviewLens {
                     pr.map(|n| format!("#{n}")).unwrap_or_else(|| "(from branch)".into())
                 );
                 let mut saved = info.clone();
-                if let Some(tok) = saved.url_token.take() {
-                    let _ = host::secret_set(info.host.secret(), &tok);
+                // A token in the pasted URL is kept for this project + source
+                // only (`source/<entry>` secret group): it never touches the
+                // plugin-wide gh/gitcode Settings secrets or another project.
+                let scope = self.store.scope().to_owned();
+                let secret_name = crate::state::source_secret_name(&scope, &saved);
+                // A different source replaces the previous pin's scoped entry:
+                // delete that entry first, so a failure leaves the previous
+                // pin untouched and stale credentials do not pile up.
+                let previous_entry = self.store.meta().source.as_ref().and_then(|s| s.token_secret.clone());
+                if let Some(old) = previous_entry
+                    && old != secret_name
+                    && host::secret_is_set(&old)
+                {
+                    super::remove_scoped_secret(&old)?;
                 }
+                let explicit_token = if let Some(tok) = saved.url_token.take() {
+                    host::secret_set(&secret_name, &tok).map_err(|e| {
+                        Error::Invalid(format!(
+                            "could not store this source's token in the host secret store ({e}); paste the URL without the token and set it under Settings › Plugins › PR Review Lens › Secrets"
+                        ))
+                    })?;
+                    saved.token_secret = Some(secret_name);
+                    true
+                } else {
+                    // The pasted URL is the source of truth: a URL without a
+                    // token drops this project's stored entry for the source,
+                    // so the Settings secret (or the same-repo remote's URL
+                    // token) applies.
+                    if host::secret_is_set(&secret_name) {
+                        super::remove_scoped_secret(&secret_name)?;
+                    }
+                    saved.token_secret = None;
+                    false
+                };
                 // A pinned source survives checkouts and overrides the git
-                // remote until the user clears or sets another one.
+                // remote until the user clears or sets another one. Only a
+                // token pasted here (`explicit_token`) wins over a same-repo
+                // remote; a plain URL keeps following the remote's token.
                 self.clear();
                 self.store.set_meta(Meta {
                     source: Some(saved),
                     source_pinned: true,
+                    source_token_explicit: explicit_token,
+                    credential_epoch: CREDENTIAL_EPOCH,
                     forced_pr: pr,
                     branch: current_branch(),
                     ..Meta::default()
@@ -168,7 +220,21 @@ impl Plugin for PrReviewLens {
         self.ensure_view_scope();
         // Every plugin entry point (events AND commands) shares the same 5s
         // wasm deadline — long loads use host::begin_task to extend it. Never
-        // do network I/O here except through load(), which opens its own task.
+        // do network I/O here except through load() or the bounded login
+        // re-check below, which both open/extend a budget explicitly.
+        //
+        // A thread frame rendered with the last confirmed login asked (via
+        // host::schedule) for a bounded re-check so the Edit affordance
+        // follows an account change without blocking render. When the login
+        // changed, patch the open snapshot in place.
+        if events.iter().any(|e| matches!(e, Event::Timer(id) if id == IDENTITY_TIMER))
+            && let Mode::Detail(id) = self.ui.mode
+        {
+            let changed = self.refresh_identity_best_effort();
+            if changed && self.frame == super::Frame::Detail(id) {
+                self.sync();
+            }
+        }
         // IDE restores several editor tabs at once → many FileOpened events in
         // one batch; only the last path matters (each apply_cached writes
         // decorations over IPC). Caches are keyed per project scope, so

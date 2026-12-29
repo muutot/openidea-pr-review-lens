@@ -50,7 +50,15 @@ pub struct RemoteInfo {
     pub host: Host,
     pub owner: String,
     pub repo: String,
+    /// Token from the URL used right now (a git remote or a pasted Set source
+    /// URL). In memory only: stripped before the source is persisted.
     pub url_token: Option<String>,
+    /// Name of the plugin secret (`source/<id>`) holding the token supplied
+    /// for this source, scoped to the project and repository. Only this name
+    /// is persisted with the stripped source; the token itself stays in the
+    /// keychain and reaches requests as `{{secret:<name>}}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_secret: Option<String>,
 }
 
 impl RemoteInfo {
@@ -156,7 +164,7 @@ fn build_info(host: Host, path: &str, url_token: Option<String>) -> Option<Remot
     let mut it = path.split('/');
     let owner = it.next().filter(|s| !s.is_empty())?.to_owned();
     let repo = it.next().filter(|s| !s.is_empty())?.to_owned();
-    Some(RemoteInfo { host, owner, repo, url_token })
+    Some(RemoteInfo { host, owner, repo, url_token, token_secret: None })
 }
 
 /// Parse a user-supplied source: a repo URL or a PR URL. Returns the repo info
@@ -180,7 +188,7 @@ pub fn parse_source_url(text: &str) -> Option<(RemoteInfo, Option<u32>)> {
             break;
         }
     }
-    Some((RemoteInfo { host: parsed.host, owner, repo, url_token: parsed.url_token }, pr))
+    Some((RemoteInfo { host: parsed.host, owner, repo, url_token: parsed.url_token, token_secret: None }, pr))
 }
 
 /// Candidate head-repo owners for `branch`, most likely first: the remote the

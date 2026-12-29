@@ -23,6 +23,18 @@ pub(crate) enum Frame {
     Detail(u64),
 }
 
+/// One-shot timer that re-checks the GitCode login after a thread frame was
+/// rendered. `render` stays offline and only schedules it; the timer event
+/// performs the bounded lookup and patches the open snapshot when needed.
+/// Scheduling the same id replaces a pending timer, so re-renders (for
+/// example viewport resizes) collapse into one lookup.
+pub(crate) const IDENTITY_TIMER: &str = "pr-review-lens-refresh-identity";
+/// Host timers have a 250 ms minimum.
+pub(crate) const IDENTITY_REFRESH_DELAY_MS: u32 = 250;
+/// Best-effort login re-checks run inside a normal 5 s event/view call; keep
+/// them well inside that budget.
+pub(crate) const BEST_EFFORT_LOGIN_TIMEOUT_MS: u32 = 3_000;
+
 #[derive(Default)]
 pub struct PrReviewLens {
     /// Storage scope this view state belongs to.
@@ -69,6 +81,18 @@ impl LoadFailures {
     }
 }
 
+/// Source chosen for a load, where it came from, and whether its credential
+/// is the token the user gave the pinned source through Set source.
+struct ResolvedSource {
+    info: RemoteInfo,
+    /// True when the source came from the current git remote, which is then
+    /// the source of truth for its URL token.
+    from_remote: bool,
+    /// True when the credential is a Set source token: it wins over the git
+    /// remote and is never replaced by a remote URL token.
+    explicit_token: bool,
+}
+
 /// Number of items in a JSON array response body. Malformed JSON or a valid
 /// non-array body is an error (surfaced to the user, not silently treated as
 /// an empty last page).
@@ -80,29 +104,49 @@ fn json_array_len(body: &str) -> Result<usize, Error> {
     }
 }
 
+/// Whether two sources name the same repository. Hosts must match exactly
+/// (the host decides the API); owner/repo are case-insensitive, as both hosts
+/// treat them and as the scoped secret entry normalizes them.
+fn same_repo(a: &RemoteInfo, b: &RemoteInfo) -> bool {
+    a.host == b.host && a.owner.eq_ignore_ascii_case(&b.owner) && a.repo.eq_ignore_ascii_case(&b.repo)
+}
+
+/// Delete one project + source entry from the `source` secret group and verify
+/// it is really gone: some host stores report success even when the underlying
+/// keychain delete failed, which would silently fall back to the plugin-wide
+/// Settings secret. Callers check `host::secret_is_set` first.
+pub(crate) fn remove_scoped_secret(name: &str) -> Result<(), Error> {
+    host::secret_delete(name).map_err(|e| {
+        Error::Invalid(format!(
+            "could not remove the stored token for this source from the host secret store ({e}); remove it under Settings › Plugins → PR Review Lens → Overview → Secret Groups → Source repository tokens"
+        ))
+    })?;
+    if host::secret_is_set(name) {
+        return Err(Error::Invalid(
+            "the stored token for this source is still set after removing it; remove it under Settings › Plugins → PR Review Lens → Overview → Secret Groups → Source repository tokens".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Reloading replaces comments with freshly parsed ones (empty replies), which
-/// would wipe replies fetched earlier. Carry them over by comment id and
-/// upgrade legacy locally-appended replies labelled "you" to the real login.
-fn carry_over_replies(comments: &mut [Comment], old: &[Comment], me: Option<&str>) {
+/// would wipe replies fetched earlier. Carry them over unchanged by comment id.
+///
+/// Replies appended locally without a confirmed login are stored with the
+/// placeholder author "you". That placeholder names no account, and `meta.me`
+/// is rewritten by reloads and identity refreshes, so it can never prove who
+/// wrote the reply: it stays "you" (the v4 reply refresh supplies the real
+/// authors on reload when it is enabled).
+fn carry_over_replies(comments: &mut [Comment], old: &[Comment]) {
     let old_replies: HashMap<u64, &Vec<Reply>> =
         old.iter().filter(|c| !c.replies.is_empty()).map(|c| (c.comment_id, &c.replies)).collect();
     for c in comments {
         if !c.replies.is_empty() {
             continue;
         }
-        let Some(rs) = old_replies.get(&c.comment_id) else { continue };
-        c.replies = rs
-            .iter()
-            .map(|r| {
-                let mut r = r.clone();
-                if r.author == "you"
-                    && let Some(me) = me
-                {
-                    r.author = me.to_owned();
-                }
-                r
-            })
-            .collect();
+        if let Some(rs) = old_replies.get(&c.comment_id) {
+            c.replies = rs.to_vec();
+        }
     }
 }
 
@@ -335,13 +379,20 @@ impl PrReviewLens {
         })
     }
 
-    /// Pick the repository to query. A source pinned by `set-source` wins,
-    /// except when it names the same repository as the current git remote:
-    /// re-deriving then picks up a rotated URL token or updated URL. An
-    /// inferred source (never pinned) is always re-derived from the remote,
-    /// falling back to the saved source only when the remote is unparseable.
-    fn resolve_source(&mut self, repo: &RepositoryInfo, pinned: bool) -> Result<RemoteInfo, Error> {
-        let saved = self.store.meta().source.clone();
+    /// Pick the repository to query. A source pinned by `set-source` wins.
+    /// It still re-derives from the current git remote when that names the
+    /// same repository and the pinned source carries no Set source token of
+    /// its own, so a rotated or updated remote URL takes effect (a token
+    /// harvested from the remote is re-derived too, never frozen). A token
+    /// supplied to `set-source` is scoped to that source and wins over the
+    /// remote's. An inferred source (never pinned) is always re-derived from
+    /// the remote, falling back to the saved source only when the remote is
+    /// unparseable.
+    fn resolve_source(&mut self, repo: &RepositoryInfo, pinned: bool) -> Result<ResolvedSource, Error> {
+        let (saved, explicit) = {
+            let meta = self.store.meta();
+            (meta.source.clone(), meta.source_token_explicit)
+        };
         let origin = repo
             .remotes
             .iter()
@@ -350,19 +401,134 @@ impl PrReviewLens {
             .map(|(_, url)| url.clone());
         let remote = origin.as_deref().and_then(remote_info);
         match saved {
-            Some(src) if pinned => match &remote {
-                Some(r) if r.host == src.host && r.owner == src.owner && r.repo == src.repo => Ok(r.clone()),
-                _ => Ok(src),
-            },
-            Some(src) => Ok(remote.unwrap_or(src)),
-            None => remote.ok_or_else(|| {
-                if origin.is_some() {
-                    Error::Invalid("remote is not GitHub or GitCode".into())
-                } else {
-                    Error::Invalid("no git remote".into())
+            Some(src) if pinned => {
+                // Only a token the user gave this source through Set source
+                // wins over a same-repo remote. Once that entry is gone (for
+                // example removed in Settings) the remote applies again.
+                let explicit_token = explicit && src.token_secret.as_deref().is_some_and(host::secret_is_set);
+                match &remote {
+                    Some(r) if !explicit_token && same_repo(r, &src) => {
+                        Ok(ResolvedSource { info: r.clone(), from_remote: true, explicit_token: false })
+                    }
+                    _ => Ok(ResolvedSource { info: src, from_remote: false, explicit_token }),
                 }
+            }
+            Some(src) => Ok(match remote {
+                Some(r) => ResolvedSource { info: r, from_remote: true, explicit_token: false },
+                None => ResolvedSource { info: src, from_remote: false, explicit_token: false },
             }),
+            None => remote
+                .map(|r| ResolvedSource { info: r, from_remote: true, explicit_token: false })
+                .ok_or_else(|| {
+                    if origin.is_some() {
+                        Error::Invalid("remote is not GitHub or GitCode".into())
+                    } else {
+                        Error::Invalid("no git remote".into())
+                    }
+                }),
         }
+    }
+
+    /// Keep a URL token in the host secret store under this project + source's
+    /// entry in the `source` secret group and return the source to persist,
+    /// token stripped. Called once a load is about to commit, so a cancelled
+    /// or failed load never changes stored credentials.
+    ///
+    /// - A URL token (git remote or pasted URL) is stored under the entry;
+    ///   failing to store it fails the load instead of leaving a source whose
+    ///   later writes would silently use another credential.
+    /// - A remote-derived source is the source of truth for its token: when
+    ///   the remote carries none, an entry left by an earlier URL token is
+    ///   removed, and a failed removal fails the load rather than claiming the
+    ///   credential is gone.
+    /// - A Set source token is kept while its entry exists.
+    /// - Any other saved source keeps only a token that already belonged to
+    ///   it; it never adopts an unrelated leftover entry.
+    fn store_source_credential(&self, resolved: &ResolvedSource) -> Result<RemoteInfo, Error> {
+        let ResolvedSource { info, from_remote, explicit_token } = resolved;
+        let name = crate::state::source_secret_name(self.store.scope(), info);
+        let mut saved = info.clone();
+        if let Some(tok) = saved.url_token.take() {
+            host::secret_set(&name, &tok).map_err(|e| {
+                Error::Invalid(format!(
+                    "could not store the token from the repository URL in the host secret store ({e}); remove the token from the URL and set it under Settings › Plugins › PR Review Lens › Secrets"
+                ))
+            })?;
+            saved.token_secret = Some(name.clone());
+        } else if *from_remote {
+            if host::secret_is_set(&name) {
+                remove_scoped_secret(&name)?;
+            }
+            saved.token_secret = None;
+        } else if *explicit_token {
+            saved.token_secret = host::secret_is_set(&name).then(|| name.clone());
+        } else {
+            saved.token_secret = (saved.token_secret.is_some() && host::secret_is_set(&name)).then(|| name.clone());
+        }
+        Ok(saved)
+    }
+
+    /// Re-derive the GitCode login with the active source credential and
+    /// update the cached identity. Returns `None` when the host cannot say
+    /// whose credential it is (or the source is not GitCode), so callers
+    /// never act on a stale login after an account change. Runs in the strict
+    /// write paths, which hold an open task with a 60 s budget.
+    fn refresh_me(&mut self, source: &RemoteInfo) -> Option<String> {
+        if source.host != Host::GitCode {
+            return None;
+        }
+        let fresh = crate::api::gitcode_login(source);
+        if self.store.meta().me != fresh {
+            self.store.update_meta(|m| m.me = fresh.clone());
+        }
+        fresh
+    }
+
+    /// Best-effort login re-check (one bounded `/user` request) used after a
+    /// thread frame is shown and after credential-using actions, so the Edit
+    /// affordance follows an account change. Returns whether the cached login
+    /// changed. A failed lookup keeps the last confirmed login; writes always
+    /// re-check strictly through [`Self::refresh_me`]. Skips pre-1.3.1 state,
+    /// which has no scoped credential to check yet.
+    fn refresh_me_if_known(&mut self, source: &RemoteInfo) -> bool {
+        if source.host != Host::GitCode || self.store.meta().credential_epoch < CREDENTIAL_EPOCH {
+            return false;
+        }
+        let Some(fresh) = crate::api::gitcode_login_within(source, BEST_EFFORT_LOGIN_TIMEOUT_MS) else {
+            return false;
+        };
+        if self.store.meta().me.as_deref() == Some(fresh.as_str()) {
+            return false;
+        }
+        self.store.update_meta(|m| m.me = Some(fresh));
+        true
+    }
+
+    /// [`Self::refresh_me_if_known`] for the current source.
+    fn refresh_identity_best_effort(&mut self) -> bool {
+        let Some(source) = self.store.meta().source.clone() else { return false };
+        self.refresh_me_if_known(&source)
+    }
+
+    /// Whether a rendered thread frame should schedule the bounded login
+    /// re-check: only GitCode sources under the scoped credential rules have
+    /// a login to check.
+    fn should_refresh_identity(&mut self) -> bool {
+        let meta = self.store.meta();
+        meta.credential_epoch >= CREDENTIAL_EPOCH && meta.source.as_ref().is_some_and(|s| s.host == Host::GitCode)
+    }
+
+    /// Pre-1.3.1 metadata relied on the plugin-wide `gh`/`gitcode` secret,
+    /// which older versions also overwrote with URL tokens from other
+    /// projects. Writes stay disabled until one Reload has re-resolved the
+    /// source under the scoped credential rules.
+    fn ensure_credential_scope(&mut self) -> Result<(), Error> {
+        if self.store.meta().credential_epoch >= CREDENTIAL_EPOCH {
+            return Ok(());
+        }
+        Err(Error::Invalid(
+            "run Reload once after upgrading so this project's credential is re-checked".into(),
+        ))
     }
 
     /// Branch switch: drop the previous branch's cached PR/comments/diff and
@@ -568,8 +734,8 @@ impl PrReviewLens {
             let meta = self.store.meta();
             meta.source.is_some() && meta.source_pinned
         };
-        let info = match self.resolve_source(&repo, pinned) {
-            Ok(info) => info,
+        let resolved = match self.resolve_source(&repo, pinned) {
+            Ok(resolved) => resolved,
             Err(e) => {
                 // Remember the failure so the automatic VCS reload does not
                 // retry (and notify) on every commit/fetch for this branch.
@@ -577,6 +743,11 @@ impl PrReviewLens {
                 return Err(e);
             }
         };
+        // The in-memory source (which may still carry a URL token for this
+        // load's own requests) drives the fetch. Its token-stripped, keychain-
+        // backed form is persisted only once the load commits, so a cancelled
+        // or failed load never changes stored credentials.
+        let info = resolved.info.clone();
         if task.is_cancelled() {
             return Err(Error::Invalid("cancelled".into()));
         }
@@ -600,6 +771,10 @@ impl PrReviewLens {
                 return Err(e);
             }
         };
+        // A cancelled load must not commit credentials, metadata or caches.
+        if task.is_cancelled() {
+            return Err(Error::Invalid("cancelled".into()));
+        }
         // Reloading replaces comments with freshly parsed ones (empty replies),
         // which would wipe replies fetched earlier by load-replies. Carry them
         // over by comment id so the detail view keeps the full thread — only
@@ -607,18 +782,13 @@ impl PrReviewLens {
         // change never leaks the old repository's replies onto matching ids.
         let old_comments = self.store.comments().to_vec();
         let old_meta = self.store.meta().clone();
-        let same_target = old_meta.pr == Some(pr)
-            && old_meta
-                .source
-                .as_ref()
-                .is_some_and(|s| s.host == info.host && s.owner == info.owner && s.repo == info.repo);
-        let real_me = old_meta
-            .me
-            .clone()
-            .filter(|_| same_target)
-            .or_else(|| if info.host == Host::GitCode { crate::api::gitcode_login(&info) } else { None });
+        let same_target = old_meta.pr == Some(pr) && old_meta.source.as_ref().is_some_and(|s| same_repo(s, &info));
+        // Re-derive the GitCode login with the credential this load uses: a
+        // cached login must not outlive an account change (a rotated remote
+        // URL token or a replaced Settings secret).
+        let real_me = if info.host == Host::GitCode { crate::api::gitcode_login(&info) } else { None };
         if same_target {
-            carry_over_replies(&mut comments, &old_comments, real_me.as_deref());
+            carry_over_replies(&mut comments, &old_comments);
         }
         // Refresh GitCode thread replies from the v4 discussions endpoint on
         // every Reload so the detail view shows the full thread like GitHub
@@ -629,6 +799,11 @@ impl PrReviewLens {
         let mut reply_error: Option<String> = None;
         if info.host == Host::GitCode && bool_setting("refreshRepliesOnReload", true) {
             let (fresh, visited, rerr) = self.gitcode_replies(&info, pr, &comments, Some(&task));
+            // Cancellation during reply paging aborts the load instead of
+            // committing a partially refreshed state.
+            if task.is_cancelled() {
+                return Err(Error::Invalid("cancelled".into()));
+            }
             for c in &mut comments {
                 if visited.contains(&c.comment_id) {
                     c.replies = fresh.get(&c.comment_id).cloned().unwrap_or_default();
@@ -651,13 +826,6 @@ impl PrReviewLens {
                 c.html_url = info.web_pr_discuss_url(pr);
             }
         }
-        // Never persist a URL-embedded PAT to the unencrypted storage file.
-        // Migrate it into the plugin's secret store, then strip it from the
-        // source we save (the in-memory `info` still uses it this session).
-        let mut saved_info = info.clone();
-        if let Some(tok) = saved_info.url_token.take() {
-            let _ = host::secret_set(info.host.secret(), &tok);
-        }
         let partial = failures.endpoint_failures > 0;
         // On a partial failure keep the previous comment cache so the list,
         // decorations and count all agree on what is actually shown — but only
@@ -667,10 +835,39 @@ impl PrReviewLens {
         // the wrong repository.
         let keep_old = partial && same_target;
         let shown: Vec<Comment> = if keep_old { old_comments } else { comments };
+        // Commit the credential now that the load has succeeded: a URL token
+        // lives only in this project + source's secret entry (never in the
+        // plugin-wide gh/gitcode secrets, never in storage). A task cancelled
+        // meanwhile (for example during the login lookup) commits nothing.
+        if task.is_cancelled() {
+            return Err(Error::Invalid("cancelled".into()));
+        }
+        let saved_info = match self.store_source_credential(&resolved) {
+            Ok(info) => info,
+            Err(e) => {
+                // Stop automatic reloads from retrying (and notifying) the
+                // same failing credential store on every VCS event.
+                self.store.remember_failed_branch(&branch);
+                return Err(e);
+            }
+        };
+        // The previous source's scoped entry is unreachable from this project
+        // once the resolved repository changes: delete it so stale credentials
+        // do not pile up in Secret Groups (or silently fall back to Settings).
+        if let Some(old_name) = old_meta.source.as_ref().and_then(|s| s.token_secret.as_deref())
+            && saved_info.token_secret.as_deref() != Some(old_name)
+            && host::secret_is_set(old_name)
+            && let Err(e) = remove_scoped_secret(old_name)
+        {
+            self.store.remember_failed_branch(&branch);
+            return Err(e);
+        }
         self.store.update_meta(|m| {
             m.pr = Some(pr);
             m.source = Some(saved_info.clone());
             m.source_pinned = pinned;
+            m.source_token_explicit = resolved.explicit_token;
+            m.credential_epoch = CREDENTIAL_EPOCH;
             m.me = real_me;
             m.branch = Some(branch.clone());
             m.failed_branch = None;
@@ -911,6 +1108,7 @@ impl PrReviewLens {
         if source.host != Host::GitCode {
             return Err(Error::Invalid("reply is only supported for GitCode".into()));
         }
+        self.ensure_credential_scope()?;
         let c = self
             .store
             .comments()
@@ -934,16 +1132,25 @@ impl PrReviewLens {
     /// snapshot. No reload (which would fire 1+N HTTP requests inside the 5s
     /// view-event deadline).
     fn submit_reply(&mut self, id: u64, body: &str) {
+        // The POST plus the strict login re-check outlive the default 5 s
+        // view-message budget.
+        let _task = host::begin_task("Posting review reply", false);
         if let Err(e) = self.post_reply(id, body) {
+            // A failed write may be the first sign of an account change: keep
+            // the open snapshot's Edit affordance honest when the login moved.
+            self.refresh_identity_best_effort();
             self.set_error(ErrorSource::Reply, e.to_string());
             self.sync();
             return;
         }
         let posted = body.trim().to_owned();
-        let me = self.store.meta().me.clone().unwrap_or_else(|| "you".into());
+        // Label the appended reply with the account behind the credential the
+        // POST just used, not a login cached before the account changed.
+        let me = self.store.meta().source.clone().and_then(|source| self.refresh_me(&source));
+        let author = me.unwrap_or_else(|| "you".into());
         self.store.update_comments(|comments| {
             if let Some(c) = comments.iter_mut().find(|c| c.comment_id == id) {
-                c.replies.push(Reply { author: me, body: posted, note_id: 0 });
+                c.replies.push(Reply { author, body: posted, note_id: 0 });
             }
         });
         self.invalidate_gutter_cache();
@@ -955,6 +1162,9 @@ impl PrReviewLens {
     /// Edit the open comment when the local user is its author.
     /// GitCode v5: PATCH /repos/{o}/{r}/pulls/comments/{id} {"body": "..."}.
     fn edit_comment(&mut self, id: u64, body: &str) {
+        // The strict ownership lookup and PATCH outlive the default 5 s
+        // view-message budget.
+        let _task = host::begin_task("Saving review comment", false);
         match self.edit_comment_inner(id, body) {
             Ok(()) => {
                 self.clear_error();
@@ -966,14 +1176,16 @@ impl PrReviewLens {
     }
 
     fn edit_comment_inner(&mut self, id: u64, body: &str) -> Result<(), Error> {
-        let (source, me) = {
-            let meta = self.store.meta();
-            let source = meta.source.clone().ok_or_else(|| Error::Invalid("no source repository".into()))?;
-            (source, meta.me.clone())
-        };
+        let source = self
+            .store
+            .meta()
+            .source
+            .clone()
+            .ok_or_else(|| Error::Invalid("no source repository".into()))?;
         if source.host != Host::GitCode {
             return Err(Error::Invalid("editing is only supported for GitCode".into()));
         }
+        self.ensure_credential_scope()?;
         let c = self
             .store
             .comments()
@@ -981,6 +1193,10 @@ impl PrReviewLens {
             .find(|c| c.comment_id == id)
             .cloned()
             .ok_or_else(|| Error::Invalid("comment not found".into()))?;
+        // Check ownership against the account behind the credential the PATCH
+        // will use: a login cached before an account change must not allow or
+        // refuse the edit on its behalf.
+        let me = self.refresh_me(&source);
         match me.as_deref() {
             Some(me) if me.eq_ignore_ascii_case(&c.author) => {}
             Some(_) => return Err(Error::Invalid("you can only edit your own comments".into())),
@@ -1018,7 +1234,14 @@ impl PrReviewLens {
     /// posted; on failure only the error is shown (the UI never flips to a
     /// state the host rejected).
     fn set_resolved(&mut self, id: u64, resolved: bool) {
-        match self.set_resolved_inner(id, resolved) {
+        // The PUT plus the bounded login re-check outlive the default 5 s
+        // view-message budget.
+        let _task = host::begin_task("Updating review thread", false);
+        let result = self.set_resolved_inner(id, resolved);
+        // Re-check the login so the in-place snapshot's Edit affordance
+        // reflects the account behind the credential that just wrote.
+        self.refresh_identity_best_effort();
+        match result {
             Ok(()) => {
                 self.clear_error();
                 self.invalidate_gutter_cache();
@@ -1045,6 +1268,7 @@ impl PrReviewLens {
         if source.host != Host::GitCode {
             return Err(Error::Invalid("resolving is only supported for GitCode".into()));
         }
+        self.ensure_credential_scope()?;
         let c = self
             .store
             .comments()
@@ -1115,6 +1339,9 @@ impl PrReviewLens {
 
     /// Post a new review comment on a line changed in the cached PR head diff.
     fn add_comment(&mut self, arg: Option<&str>, ctx: &Invocation) -> Result<String, Error> {
+        // The POST, strict login re-check and detail lookup outlive the
+        // default 5 s command budget.
+        let _task = host::begin_task("Posting review comment", false);
         let line = arg
             .and_then(|a| a.parse::<u32>().ok())
             .ok_or_else(|| Error::Invalid("no PR line selected".into()))?;
@@ -1129,6 +1356,7 @@ impl PrReviewLens {
             let pr = meta.pr.ok_or_else(|| Error::Invalid("no PR loaded (run Reload first)".into()))?;
             (source, pr)
         };
+        self.ensure_credential_scope()?;
         let (file_path, head_sha) = {
             let diff = self
                 .store
@@ -1158,6 +1386,10 @@ impl PrReviewLens {
         let payload = new_comment_payload(source.host, &head_sha, &file_path, line, body);
         let response = api_post_json(&url, &source, &payload)?;
         let posted: serde_json::Value = serde_json::from_str(&response).unwrap_or_default();
+        // Re-derive the login behind the credential the POST just used; a
+        // cached login from before an account change must not label the new
+        // comment or decide whether it is editable.
+        let me = self.refresh_me(&source);
         let mut comment_id = posted
             .get("id")
             .and_then(|n| n.as_u64().or_else(|| n.as_str().and_then(|s| s.parse().ok())))
@@ -1190,7 +1422,7 @@ impl PrReviewLens {
             .and_then(|s| s.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .or_else(|| self.store.meta().me.clone());
+            .or(me);
         if let Some(n) = detail_json
             .as_ref()
             .and_then(|v| v.get("id"))
